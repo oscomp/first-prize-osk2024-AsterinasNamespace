@@ -17,6 +17,7 @@
 
 [星绽Kernel](https://asterinas.github.io/book/kernel/index.html) 是一个高效、安全、通用的 OS 内核，基于 Rust 语言和 [框内核架构](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html) 架构，提供 Linux ABI；[runc](https://github.com/opencontainers/runc) 是根据 OCI 规范生成和运行容器的 CLI 工具。我们的最终目标是拓展星绽 Kernel，给星绽 Kernel 增加 namespace 和 cgroup 等 容器技术必要的 Linux 支持，最终在星绽 Kernel 中成功运行 runc 容器运行时。  
 基于以上目标，我们将项目拆分成下面几个子目标，我们需要在项目中完成以下功能：
+
 注意：下面的内容是建议内容，不要求必须全部完成。选择本项目的同学也可与导师联系，提出自己的新想法，如导师认可，可加入预期目标。
 
 | 目标编号 | 目标内容                             | 目标描述                                                      |
@@ -31,7 +32,7 @@
 
 | 目标编号 | 完成情况  | 描述                                                                 |
 | ---- | ----- | ------------------------------------------------------------------ |
-| 1    | 已完成   | 在保证安全性与性能的同时，重新设计了星绽 Kernel 虚拟文件系统的数据结构，成功解决了路径名查找错误和目录树位置确定歧义两个问题 |
+| 1    | 已完成   | 在保证安全性与性能的同时，重新设计了星绽 Kernel 虚拟文件系统的数据结构，成功解决了路径名查找错误和目录树位置确定歧义两个问题。 |
 | 2    | 已完成   | 实现了 mount 和 umount 系统调用，以及 Mount Namespace，经过测试成功隔离了进程的文件系统视图      |
 | 3    | 已完成   | 实现了 UTS Namespace 和 NET Namespace，经过测试成功隔离了进程的主机信息和网络资源            |
 | 4    | 已完成   | 实现了 runc 所需且星绽未实现的 20 多个系统调用，并添加了测试用例                              |
