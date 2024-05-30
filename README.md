@@ -11,7 +11,7 @@
 # 项目说明
 
 - 初赛文档:[初赛文档](./初赛报告.pdf)
-- 演示视频:
+- 演示视频:[视频网盘链接](https://pan.quark.cn/s/566826f161c7)
 
 # 项目简介
 
@@ -94,7 +94,7 @@ make run AUTO_TEST=regression
 /regression/run_regression_test.sh 
 ```
 
-具体测试方法与测试结果可见[初赛文档](./初赛报告.pdf)。
+具体测试方法与测试结果可见[初赛文档](./初赛报告.pdf)和[视频网盘链接](https://pan.quark.cn/s/566826f161c7)。
 
 # 碰到的问题与解决方法
 
