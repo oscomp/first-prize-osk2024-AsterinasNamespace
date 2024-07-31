@@ -4,16 +4,18 @@
 
 - 赛题：[proj306-Rust-OS-for-Framekernel-Architecture](https://github.com/oscomp/proj306-Rust-OS-for-Framekernel-Architecture?tab=readme-ov-file)
 - 队名：HUSTer
-- 团队成员：王振辰、张文达、李紫沂
+- 团队成员：王振辰、张文达
 - 指导教师：李志
 - 参赛学校：华中科技大学
 
 # 项目说明
 
-- 初赛文档:[初赛文档](./初赛报告.pdf)
+- 项目文档:[项目文档](./项目文档.pdf)
 - 演示视频:[视频网盘链接](https://pan.quark.cn/s/566826f161c7)
 
 # 项目简介
+
+![./images/Asterinas.svg](Asterinas)
 
 [星绽Kernel](https://asterinas.github.io/book/kernel/index.html) 是一个高效、安全、通用的 OS 内核，基于 Rust 语言和 [框内核架构](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html) 架构，提供 Linux ABI；[runc](https://github.com/opencontainers/runc) 是根据 OCI 规范生成和运行容器的 CLI 工具。星绽正致力于成为虚拟机（VM）的理想来宾操作系统，以及生产环境中虚拟机式裸机服务器的首选主机操作系统。得益于其创新的框架内核架构，Asterinas在内存安全方面提供了强有力的保障。在云原生时代，应用广泛部署在容器中，而runc和Docker等流行的容器运行时依赖于Linux提供的操作系统级隔离。然而，Linux容器容易受到权限提升漏洞的影响。星绽的架构以安全为核心，能够提供更为可靠的操作系统级隔离，这使其成为构建安全容器的理想选择。为了进一步强化这一优势，星绽正在积极扩展其内核功能。
 
@@ -42,8 +44,6 @@
 | 4        | 已完成   | 实现了 runc 所需且星绽未实现的 20 多个系统调用，并添加了测试用例                                                               |
 | 5        | 已完成   | 实现了 proc 文件系统，并且添加了 7 个文件条目                                                                                  |
 
-项目的具体设计与实现可见[初赛文档](./初赛报告.pdf)
-
 # 主要工作与创新点
 
 **完成赛题基本要求**：完成了对容器化功能的基本支持，包括三个Namespace、二十多个系统调用 、procfs文件系统的设计与实现。除此之外还解决了容器虚拟文件系统的问题、加入了/dev/null等特殊文件、完成了对sysfs与cgroup的设计。
@@ -53,8 +53,9 @@
 **创新点**：
 
 1. **更完善的虚拟文件系统**：针对星绽中存在的路径名查找错误问题，我们重新设计了虚拟文件系统，不仅完善了星绽的功能性，并且提高了安全性。
-2. **更统一的网络资源管理**：对于Linux中网络命名空间存在的问题：命名空间支持不完整和检查不完整，我们实现了更统一的网络资源管理，并且在此基础上实现了网络命名空间，提供网络资源的隔离。
-3. **零成本的访问控制原则**：我们充分利用了Rust语言的特性，在编译阶段就对敏感代码的使用进行了严格的限制，从而避免了潜在的误用风险。对虚拟文件系统以及capabilities的设计我们都应用了此原则。
+2. **更统一的网络命名空间**：对于Linux中网络命名空间存在的问题：命名空间支持不完整和检查不完整，我们实现了更统一的网络命名空间控制进程的网络资源。
+3. **零成本的访问控制原则**：我们充分利用了Rust语言的特性，在编译阶段就对敏感代码的使用进行了严格的限制，从而避免了潜在的误用风险。
+
 
 # 构建和测试项目
 
@@ -151,7 +152,7 @@ exit #返回原进程
 
 我们使用了 [gVisor](https://github.com/google/gvisor) 项目中的 [系统调用测试](https://github.com/google/gvisor/tree/master/test/syscalls/linux)，在 `asterinas\test\syscall_test\Makefile` 中加入对应的测试名即可。gVisor项目中的测试如下图所示：
 
-![img](images\gVisor.png)
+![img](./images/gVisor.png)
 
 运行以下命令在星绽上构建并测试
 
@@ -167,7 +168,7 @@ make run AUTO_TEST=syscall
 
 测试结果如下图所示：
 
-![img](images\run_syscall_test.png)
+![img](./images/run_syscall_test.png)
 
 对于 gVisor 项目中没有的系统调用测试，我们编写了测试用例，在 `asterinas\test\apps`文件夹中可见。
 运行以下命令构建并测试
@@ -184,13 +185,13 @@ make run AUTO_TEST=test
 
 测试结果如下图所示：
 
-![img](images\run_regression.png)
+![img](./images/run_regression.png)
 
 ### proc文件系统
 
 我们设计与实现了proc文件系统，并添加了7个文件条目，因此直接使用文件系统相关系统调用就可以测试其功能性，因此我们直接展示其文件内容。
 
-![img](images\proc.png)
+![img](./images/proc.png)
 
 # 碰到的问题与解决方法
 
