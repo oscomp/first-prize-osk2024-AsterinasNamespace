@@ -15,7 +15,7 @@
 
 # 项目简介
 
-![./images/Asterinas.svg](Asterinas)
+![Asterinas](./images/Asterinas.png)
 
 [星绽Kernel](https://asterinas.github.io/book/kernel/index.html) 是一个高效、安全、通用的 OS 内核，基于 Rust 语言和 [框内核架构](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html) 架构，提供 Linux ABI；[runc](https://github.com/opencontainers/runc) 是根据 OCI 规范生成和运行容器的 CLI 工具。星绽正致力于成为虚拟机（VM）的理想来宾操作系统，以及生产环境中虚拟机式裸机服务器的首选主机操作系统。得益于其创新的框架内核架构，Asterinas在内存安全方面提供了强有力的保障。在云原生时代，应用广泛部署在容器中，而runc和Docker等流行的容器运行时依赖于Linux提供的操作系统级隔离。然而，Linux容器容易受到权限提升漏洞的影响。星绽的架构以安全为核心，能够提供更为可靠的操作系统级隔离，这使其成为构建安全容器的理想选择。为了进一步强化这一优势，星绽正在积极扩展其内核功能。
 
@@ -55,7 +55,6 @@
 1. **更完善的虚拟文件系统**：针对星绽中存在的路径名查找错误问题，我们重新设计了虚拟文件系统，不仅完善了星绽的功能性，并且提高了安全性。
 2. **更统一的网络命名空间**：对于Linux中网络命名空间存在的问题：命名空间支持不完整和检查不完整，我们实现了更统一的网络命名空间控制进程的网络资源。
 3. **零成本的访问控制原则**：我们充分利用了Rust语言的特性，在编译阶段就对敏感代码的使用进行了严格的限制，从而避免了潜在的误用风险。
-
 
 # 构建和测试项目
 
