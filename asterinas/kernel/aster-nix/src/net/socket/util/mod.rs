@@ -8,5 +8,5 @@ pub mod socket_addr;
 
 pub use message_header::MessageHeader;
 pub(in crate::net) use message_header::{
-    copy_packet_from_user, copy_packet_to_user, create_packet_buffer,
+    copy_message_from_user, copy_message_to_user, create_message_buffer,
 };

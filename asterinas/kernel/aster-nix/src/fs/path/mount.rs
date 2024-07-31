@@ -6,6 +6,7 @@ use crate::{
         utils::{FileSystem, InodeType},
     },
     prelude::*,
+    process::Process,
 };
 
 /// The MountNode can form a mount tree to maintain the mount information.
@@ -84,7 +85,7 @@ impl MountNode {
     /// Unmount a child mount node from the mountpoint and return it.
     ///
     /// The mountpoint should belong to this mount node, or an error is returned.
-    pub fn umount(&self, mountpoint: &Dentry) -> Result<Arc<Self>> {
+    pub fn unmount(&self, mountpoint: &Dentry) -> Result<Arc<Self>> {
         if !Arc::ptr_eq(mountpoint.mount_node(), &self.this()) {
             return_errno_with_message!(Errno::EINVAL, "mountpoint not belongs to this");
         }
@@ -97,12 +98,13 @@ impl MountNode {
         Ok(child_mount)
     }
 
-    /// Clone a mount node with the an root Dentry_.
+    /// Clone a mount node with the an root `Dentry_`.
+    ///
     /// The new mount node will have the same fs as the original one and
     /// have no parent and children. We should set the parent and children manually.
-    pub fn clone_mount_node(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {
+    fn clone_mount_node(&self, root_dentry: &Arc<Dentry_>) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
-            root_dentry,
+            root_dentry: root_dentry.clone(),
             mountpoint_dentry: RwLock::new(None),
             parent: RwLock::new(None),
             children: Mutex::new(BTreeMap::new()),
@@ -111,12 +113,23 @@ impl MountNode {
         })
     }
 
-    /// Copies a mount tree starting from the specified root `Dentry_`.
+    /// Clone a mount tree starting from the specified root `Dentry_`.
+    ///
     /// The new mount tree will replicate the structure of the original tree.
     /// The new tree is a separate entity rooted at the given `Dentry_`,
     /// and the original tree remains unchanged.
-    pub fn copy_mount_node_tree(&self, root_dentry: Arc<Dentry_>) -> Arc<Self> {
+    ///
+    /// If `recursive` is set to `true`, the entire tree will be copied.
+    /// Otherwise, only the root mount node will be copied.
+    pub(super) fn clone_mount_node_tree(
+        &self,
+        root_dentry: &Arc<Dentry_>,
+        recursive: bool,
+    ) -> Arc<Self> {
         let new_root_mount = self.clone_mount_node(root_dentry);
+        if !recursive {
+            return new_root_mount.clone();
+        }
         let mut stack = vec![self.this()];
         let mut new_stack = vec![new_root_mount.clone()];
 
@@ -125,53 +138,24 @@ impl MountNode {
             let old_children = old_mount.children.lock();
             for old_child_mount in old_children.values() {
                 let mountpoint_dentry = old_child_mount.mountpoint_dentry().unwrap();
-                if !mountpoint_dentry.is_subdir(old_mount.root_dentry.clone()) {
+                if !mountpoint_dentry.is_descendant_of(old_mount.root_dentry()) {
                     continue;
                 }
                 let new_child_mount =
-                    old_child_mount.clone_mount_node(old_child_mount.root_dentry.clone());
+                    old_child_mount.clone_mount_node(old_child_mount.root_dentry());
                 let key = mountpoint_dentry.key();
                 new_parent_mount
                     .children
                     .lock()
                     .insert(key, new_child_mount.clone());
-                new_child_mount.set_parent(new_parent_mount.clone());
+                new_child_mount.set_parent(&new_parent_mount);
                 new_child_mount
-                    .set_mountpoint_dentry(old_child_mount.mountpoint_dentry().unwrap().clone());
+                    .set_mountpoint_dentry(&old_child_mount.mountpoint_dentry().unwrap());
                 stack.push(old_child_mount.clone());
                 new_stack.push(new_child_mount.clone());
             }
         }
         new_root_mount.clone()
-    }
-
-    /// Move process root and cwd directory to new mount node tree.
-    pub fn process_move(&self) {
-        let current = current!();
-        let mut stack = vec![self.this().clone()];
-        let root = current.fs().read().root().clone();
-        let cwd = current.fs().read().cwd().clone();
-
-        while let Some(current_mount_node) = stack.pop() {
-            if Arc::ptr_eq(
-                current_mount_node.root_dentry(),
-                root.mount_node().root_dentry(),
-            ) {
-                root.move_root(current_mount_node.clone());
-            }
-
-            if Arc::ptr_eq(
-                current_mount_node.root_dentry(),
-                cwd.mount_node().root_dentry(),
-            ) {
-                cwd.move_cwd(current_mount_node.clone());
-            }
-
-            let children = current_mount_node.children.lock();
-            for child in children.values() {
-                stack.push(child.clone());
-            }
-        }
     }
 
     /// Detach the mount node from the parent mount node.
@@ -186,25 +170,64 @@ impl MountNode {
     }
 
     /// Attach the mount node to the mountpoint.
-    fn attach_mount_node(&self, mountpoint: Arc<Dentry>) {
+    fn attach_mount_node(&self, mountpoint: &Arc<Dentry>) {
         let key = mountpoint.key();
         mountpoint
             .mount_node()
             .children
             .lock()
             .insert(key, self.this());
-        self.set_parent(mountpoint.mount_node().clone());
+        self.set_parent(mountpoint.mount_node());
         mountpoint.set_mountpoint(self.this());
     }
 
     /// Graft the mount node tree to the mountpoint.
-    pub fn graft_mount_node_tree(&self, mountpoint: Arc<Dentry>) -> Result<()> {
+    pub fn graft_mount_node_tree(&self, mountpoint: &Arc<Dentry>) -> Result<()> {
         if mountpoint.type_() != InodeType::Dir {
             return_errno!(Errno::ENOTDIR);
         }
         self.detach_mount_node();
-        self.attach_mount_node(mountpoint.clone());
+        self.attach_mount_node(mountpoint);
         Ok(())
+    }
+
+    /// Move the process root and cwd to this mount node.
+    ///
+    /// `self`` is the root of the mount node tree that needs to be moved.
+    /// Before using this method, we often need to copy a new mount node tree.
+    fn move_process_root_and_cwd(&self, process: &Arc<Process>) {
+        let mut stack = vec![self.this().clone()];
+        let root = process.fs().read().root().clone();
+        let cwd = process.fs().read().cwd().clone();
+
+        while let Some(current_mount_node) = stack.pop() {
+            if Arc::ptr_eq(
+                current_mount_node.root_dentry(),
+                root.mount_node().root_dentry(),
+            ) {
+                root.move_root(&current_mount_node, process);
+            }
+
+            if Arc::ptr_eq(
+                current_mount_node.root_dentry(),
+                cwd.mount_node().root_dentry(),
+            ) {
+                cwd.move_cwd(&current_mount_node, process);
+            }
+
+            let children = current_mount_node.children.lock();
+            for child in children.values() {
+                stack.push(child.clone());
+            }
+        }
+    }
+
+    /// Clone the mount node tree and move the process
+    /// root and cwd to the new mount node tree.
+    pub fn clone_mount_node_tree_and_move(&self, process: &Arc<Process>) -> Arc<Self> {
+        let new_mount_node = self.clone_mount_node_tree(self.root_dentry(), true);
+        new_mount_node.move_process_root_and_cwd(process);
+        new_mount_node
     }
 
     /// Try to get a child mount node from the mountpoint.
@@ -215,12 +238,12 @@ impl MountNode {
         self.children.lock().get(&mountpoint.key()).cloned()
     }
 
-    /// Get the root Dentry_ of this mount node.
+    /// Get the root `Dentry_` of this mount node.
     pub fn root_dentry(&self) -> &Arc<Dentry_> {
         &self.root_dentry
     }
 
-    /// Try to get the mountpoint Dentry_ of this mount node.
+    /// Try to get the mountpoint `Dentry_` of this mount node.
     pub fn mountpoint_dentry(&self) -> Option<Arc<Dentry_>> {
         self.mountpoint_dentry.read().clone()
     }
@@ -229,9 +252,10 @@ impl MountNode {
     ///
     /// In some cases we may need to reset the mountpoint of
     /// the created MountNode, such as move mount.
-    pub fn set_mountpoint_dentry(&self, inner: Arc<Dentry_>) {
+    pub fn set_mountpoint_dentry(&self, inner: &Arc<Dentry_>) {
         let mut mountpoint_dentry = self.mountpoint_dentry.write();
-        *mountpoint_dentry = Some(inner);
+        *mountpoint_dentry = Some(inner.clone());
+        inner.set_mountpoint_dentry();
     }
 
     /// Flushes all pending filesystem metadata and cached file data to the device.
@@ -255,9 +279,9 @@ impl MountNode {
     ///
     /// In some cases we may need to reset the parent of
     /// the created MountNode, such as move mount.
-    pub fn set_parent(&self, mount_node: Arc<MountNode>) {
+    pub fn set_parent(&self, mount_node: &Arc<MountNode>) {
         let mut parent = self.parent.write();
-        *parent = Some(Arc::downgrade(&mount_node));
+        *parent = Some(Arc::downgrade(mount_node));
     }
 
     /// Get strong reference to self.

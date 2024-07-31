@@ -14,10 +14,7 @@ pub fn sys_capget(cap_user_header_addr: Vaddr, cap_user_data_addr: Vaddr) -> Res
     let cap_user_header: cap_user_header_t =
         read_val_from_user::<cap_user_header_t>(cap_user_header_addr)?;
 
-    // Validate the `header`.
     if cap_user_header.version != LINUX_CAPABILITY_VERSION_3 {
-        // Return an error if the version is not supported.
-        // For simplicity, we assume that the header version is CAPABILITY_VERSION_3.
         return_errno_with_message!(Errno::EINVAL, "not supported (capability version is not 3)");
     };
 
@@ -31,18 +28,18 @@ pub fn sys_capget(cap_user_header_addr: Vaddr, cap_user_data_addr: Vaddr) -> Res
     }
 
     let credentials = credentials();
-    let inheritablecap = credentials.inheritablecap();
-    let permittedcap = credentials.permittedcap();
-    let effectivecap = credentials.effectivecap();
+    let inheritable_capset = credentials.inheritable_capset();
+    let permitted_capset = credentials.permitted_capset();
+    let effective_capset = credentials.effective_capset();
 
     // Annoying legacy format with 64-bit capabilities exposed as two sets of 32-bit fields,
     // so we need to split the capability values up.
     let result = cap_user_data_t {
         // Note we silently drop the upper capabilities here.
         // This behavior is considered fail-safe behavior.
-        effective: effectivecap.as_u32(),
-        permitted: permittedcap.as_u32(),
-        inheritable: inheritablecap.as_u32(),
+        effective: effective_capset.as_u32(),
+        permitted: permitted_capset.as_u32(),
+        inheritable: inheritable_capset.as_u32(),
     };
 
     write_val_to_user(cap_user_data_addr, &result)?;

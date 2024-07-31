@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(unused_variables)]
+
 use core::sync::atomic::Ordering;
 
-use aster_frame::{
-    cpu::UserContext,
-    user::{UserContextApi, UserSpace},
-    vm::VmIo,
-};
 use aster_rights::Full;
+use ostd::{
+    cpu::UserContext,
+    mm::VmIo,
+    user::{UserContextApi, UserSpace},
+};
 
 use super::{
     credentials,
+    namespaces::net_namespace::NetNamespace,
     posix_thread::{PosixThread, PosixThreadBuilder, PosixThreadExt, ThreadName},
     process_table,
     process_vm::ProcessVm,
@@ -22,10 +25,7 @@ use crate::{
     current_thread,
     fs::{file_table::FileTable, fs_resolver::FsResolver, utils::FileCreationMask},
     prelude::*,
-    process::namespace::{
-        mnt_namespace::MntNamespace, net_namespace::NetNamespace, uts_namespace::UtsNamespace,
-        Namespaces,
-    },
+    process::namespaces::Namespaces,
     thread::{allocate_tid, thread_table, Thread, Tid},
     util::write_val_to_user,
     vm::vmar::Vmar,
@@ -186,8 +186,6 @@ fn clone_child_thread(parent_context: &UserContext, clone_args: CloneArgs) -> Re
 
     let child_tid = allocate_tid();
     let child_thread = {
-        let is_main_thread = child_tid == current.pid();
-
         let credentials = {
             let credentials = credentials();
             Credentials::new_from(&credentials)
@@ -195,8 +193,7 @@ fn clone_child_thread(parent_context: &UserContext, clone_args: CloneArgs) -> Re
 
         let thread_builder = PosixThreadBuilder::new(child_tid, child_user_space, credentials)
             .process(Arc::downgrade(&current))
-            .sig_mask(sig_mask)
-            .is_main_thread(is_main_thread);
+            .sig_mask(sig_mask);
         thread_builder.build()
     };
 
@@ -250,9 +247,6 @@ fn clone_child_process(
     // clone fs
     let child_fs = clone_fs(current.fs(), clone_flags);
 
-    // clone namespaces
-    let child_namespaces = clone_ns(current.namespaces(), clone_flags);
-
     // clone umask
     let child_umask = {
         let parent_umask = current.umask().read().get();
@@ -301,7 +295,6 @@ fn clone_child_process(
             .process_vm(child_process_vm)
             .file_table(child_file_table)
             .fs(child_fs)
-            .namespaces(child_namespaces)
             .umask(child_umask)
             .sig_dispositions(child_sig_dispositions)
             .nice(child_nice);
@@ -322,6 +315,10 @@ fn clone_child_process(
         clone_args.child_tidptr,
         clone_flags,
     )?;
+
+    // clone namespaces and switch to new namespaces
+    let child_namespaces = clone_namespaces(&child, current.namespaces(), clone_flags);
+    child.switch_namespaces(child_namespaces);
 
     // Sets parent process and group for child process.
     set_parent_and_group(&current, &child);
@@ -417,33 +414,6 @@ fn clone_fs(
     }
 }
 
-fn clone_ns(parent_ns: &Arc<Mutex<Namespaces>>, clone_flags: CloneFlags) -> Arc<Mutex<Namespaces>> {
-    let parent_namespaces = parent_ns.lock();
-
-    let new_mnt_ns = if clone_flags.contains(CloneFlags::CLONE_NEWNS) {
-        MntNamespace::copy_mnt_ns(parent_namespaces.mnt_ns())
-    } else {
-        parent_namespaces.mnt_ns().clone()
-    };
-
-    let new_uts_ns = if clone_flags.contains(CloneFlags::CLONE_NEWUTS) {
-        UtsNamespace::copy_uts_ns(parent_namespaces.uts_ns())
-    } else {
-        parent_namespaces.uts_ns().clone()
-    };
-
-    let new_net_ns = if clone_flags.contains(CloneFlags::CLONE_NEWNET) {
-        let (new, _) = NetNamespace::new_with_loopback();
-        new
-    } else {
-        parent_namespaces.net_ns().clone()
-    };
-
-    Arc::new(Mutex::new(Namespaces::new(
-        new_mnt_ns, new_uts_ns, new_net_ns,
-    )))
-}
-
 fn clone_files(
     parent_file_table: &Arc<Mutex<FileTable>>,
     clone_flags: CloneFlags,
@@ -456,6 +426,35 @@ fn clone_files(
     } else {
         Arc::new(Mutex::new(parent_file_table.lock().clone()))
     }
+}
+
+fn clone_namespaces(
+    process: &Arc<Process>,
+    parent_namespaces: &Arc<Mutex<Namespaces>>,
+    clone_flags: CloneFlags,
+) -> Arc<Mutex<Namespaces>> {
+    let parent_namespaces = parent_namespaces.lock();
+
+    let new_mnt_ns = if clone_flags.contains(CloneFlags::CLONE_NEWNS) {
+        parent_namespaces.mnt_ns().copy_mnt_ns(process)
+    } else {
+        parent_namespaces.mnt_ns().clone()
+    };
+
+    let new_uts_ns = if clone_flags.contains(CloneFlags::CLONE_NEWUTS) {
+        parent_namespaces.uts_ns().copy_uts_ns()
+    } else {
+        parent_namespaces.uts_ns().clone()
+    };
+
+    let mut new_net_ns = parent_namespaces.net_ns().clone();
+    if clone_flags.contains(CloneFlags::CLONE_NEWNET) {
+        (new_net_ns, _) = NetNamespace::new_with_loopback();
+    }
+
+    Arc::new(Mutex::new(Namespaces::new(
+        new_mnt_ns, new_uts_ns, new_net_ns,
+    )))
 }
 
 fn clone_sighand(
@@ -493,11 +492,9 @@ fn set_parent_and_group(parent: &Arc<Process>, child: &Arc<Process>) {
     process_table_mut.insert(child.pid(), child.clone());
 }
 
-pub fn do_unshare(unshare_flags: CloneFlags) -> Result<()> {
+pub fn unshare(unshare_flags: CloneFlags) -> Result<()> {
     let current = current!();
-    unshare_flags.check_unsupported_flags()?;
-
-    let child_namespaces = clone_ns(current.namespaces(), unshare_flags);
+    let child_namespaces = clone_namespaces(&current, current.namespaces(), unshare_flags);
     current.switch_namespaces(child_namespaces);
     Ok(())
 }

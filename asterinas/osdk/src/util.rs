@@ -2,7 +2,8 @@
 
 use std::{
     ffi::OsStr,
-    fs,
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -11,16 +12,12 @@ use crate::{error::Errno, error_msg};
 
 use quote::ToTokens;
 
-/// FIXME: We should publish the asterinas crates to a public registry
-/// and use the published version in the generated Cargo.toml.
-pub const ASTER_GIT_LINK: &str = "https://github.com/asterinas/asterinas";
-/// Make sure it syncs with the builder dependency in Cargo.toml.
-pub const ASTER_GIT_REV: &str = "c9b66bd";
-pub fn aster_crate_dep(crate_name: &str) -> String {
-    format!(
-        "{} = {{ git = \"{}\", rev = \"{}\" }}",
-        crate_name, ASTER_GIT_LINK, ASTER_GIT_REV
-    )
+/// The version of OSTD on crates.io.
+///
+/// OSTD shares the same version with OSDK, so just use the version of OSDK here.
+pub const OSTD_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub fn ostd_dep() -> String {
+    format!("ostd = {{ version = \"{}\" }}", OSTD_VERSION)
 }
 
 fn cargo() -> Command {
@@ -88,7 +85,7 @@ pub struct CrateInfo {
 /// If there are multiple kernel crates or no kernel crates in the workspace,
 /// this function will exit with an error.
 ///
-/// A crate is considered a kernel crate if it utilizes the `aster_main` macro.
+/// A crate is considered a kernel crate if it utilizes the `ostd::main` macro.
 fn get_default_member(metadata: &serde_json::Value) -> &str {
     let default_members = metadata
         .get("workspace_default_members")
@@ -124,7 +121,7 @@ fn get_default_member(metadata: &serde_json::Value) -> &str {
                     syn::parse_file(&content).unwrap()
                 };
 
-                contains_aster_main_macro(&file)
+                contains_ostd_main_macro(&file)
             })
             .collect()
     };
@@ -142,7 +139,7 @@ fn get_default_member(metadata: &serde_json::Value) -> &str {
     packages[0].get("id").unwrap().as_str().unwrap()
 }
 
-fn contains_aster_main_macro(file: &syn::File) -> bool {
+fn contains_ostd_main_macro(file: &syn::File) -> bool {
     for item in &file.items {
         let syn::Item::Fn(item_fn) = item else {
             continue;
@@ -150,7 +147,7 @@ fn contains_aster_main_macro(file: &syn::File) -> bool {
 
         for attr in &item_fn.attrs {
             let attr = format!("{}", attr.to_token_stream());
-            if attr.as_str() == "# [aster_main]" {
+            if attr.as_str() == "# [ostd :: main]" || attr.as_str() == "#[main]" {
                 return true;
             }
         }
@@ -163,25 +160,29 @@ pub fn get_current_crate_info() -> CrateInfo {
     let metadata = get_cargo_metadata(None::<&str>, None::<&[&str]>).unwrap();
 
     let default_member = get_default_member(&metadata);
-    // Prior 202403 (Rust 1.77.1), the default member string here is in the form of
+    parse_package_id_string(default_member)
+}
+
+pub fn parse_package_id_string(package_id: &str) -> CrateInfo {
+    // Prior to 202403 (Rust 1.77.1), the package id string here is in the form of
     // "<crate_name> <crate_version> (path+file://<crate_path>)".
     // After that, it's
     // "path+file://<crate_path>#<crate_name>@<crate_version>", in which the crate
     // name might not exist if it is the last component of the path.
-    if default_member.starts_with("path+file://") {
+    if package_id.starts_with("path+file://") {
         // After 1.77.1
-        if default_member.contains('@') {
-            let default_member = default_member.split(['#', '@']).collect::<Vec<&str>>();
+        if package_id.contains('@') {
+            let package_id_segments = package_id.split(['#', '@']).collect::<Vec<&str>>();
             CrateInfo {
-                name: default_member[1].to_string(),
-                version: default_member[2].to_string(),
-                path: default_member[0]
+                name: package_id_segments[1].to_string(),
+                version: package_id_segments[2].to_string(),
+                path: package_id_segments[0]
                     .trim_start_matches("path+file://")
                     .to_string(),
             }
         } else {
-            let default_member = default_member.split(['#']).collect::<Vec<&str>>();
-            let path = default_member[0]
+            let package_id_segments = package_id.split(['#']).collect::<Vec<&str>>();
+            let path = package_id_segments[0]
                 .trim_start_matches("path+file://")
                 .to_string();
             CrateInfo {
@@ -191,13 +192,13 @@ pub fn get_current_crate_info() -> CrateInfo {
                     .to_str()
                     .unwrap()
                     .to_string(),
-                version: default_member[1].to_string(),
+                version: package_id_segments[1].to_string(),
                 path,
             }
         }
     } else {
         // Before 1.77.1
-        let default_member = default_member.split(' ').collect::<Vec<&str>>();
+        let default_member = package_id.split(' ').collect::<Vec<&str>>();
         CrateInfo {
             name: default_member[0].to_string(),
             version: default_member[1].to_string(),
@@ -205,6 +206,46 @@ pub fn get_current_crate_info() -> CrateInfo {
                 .trim_start_matches("(path+file://")
                 .trim_end_matches(')')
                 .to_string(),
+        }
+    }
+}
+
+/// Print source line stack trace if a panic is detected from QEMU log.
+///
+/// The source line is produced with the `addr2line` command using the PC values in the panic
+/// stack trace.
+pub fn trace_panic_from_log(qemu_log: File, bin_path: PathBuf) {
+    // We read last 500 lines since more than 100 layers of stack trace is unlikely.
+    let reader = rev_buf_reader::RevBufReader::new(qemu_log);
+    let lines: Vec<String> = reader.lines().take(500).map(|l| l.unwrap()).collect();
+    let mut trace_exists = false;
+    let mut stack_num = 0;
+    let pc_matcher = regex::Regex::new(r" - pc (0x[0-9a-fA-F]+)").unwrap();
+    let exe = bin_path.to_string_lossy();
+    let mut addr2line = Command::new("addr2line");
+    addr2line.args(["-e", &exe]);
+    let mut addr2line_proc = addr2line
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for line in lines.into_iter().rev() {
+        if line.contains("printing stack trace:") {
+            println!("[OSDK] The kernel seems panicked. Parsing stack trace for source lines:");
+            trace_exists = true;
+        }
+        if trace_exists {
+            if let Some(cap) = pc_matcher.captures(&line) {
+                let pc = cap.get(1).unwrap().as_str();
+                let mut stdin = addr2line_proc.stdin.as_ref().unwrap();
+                stdin.write_all(pc.as_bytes()).unwrap();
+                stdin.write_all(b"\n").unwrap();
+                let mut line = String::new();
+                let mut stdout = BufReader::new(addr2line_proc.stdout.as_mut().unwrap());
+                stdout.read_line(&mut line).unwrap();
+                stack_num += 1;
+                println!("({: >3}) {}", stack_num, line.trim());
+            }
         }
     }
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(unused_variables)]
+
 //! Opend File Handle
 
 use crate::{
@@ -10,25 +12,42 @@ use crate::{
     },
     net::socket::Socket,
     prelude::*,
-    process::{signal::Poller, Gid, Uid},
+    process::{signal::Pollable, Gid, Uid},
 };
 
 /// The basic operations defined on a file
-pub trait FileLike: Send + Sync + Any {
+pub trait FileLike: Pollable + Send + Sync + Any {
     fn read(&self, buf: &mut [u8]) -> Result<usize> {
-        return_errno_with_message!(Errno::EINVAL, "read is not supported");
+        return_errno_with_message!(Errno::EBADF, "the file is not valid for reading");
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize> {
-        return_errno_with_message!(Errno::EINVAL, "write is not supported");
+        return_errno_with_message!(Errno::EBADF, "the file is not valid for writing");
+    }
+
+    /// Read at the given file offset.
+    ///
+    /// The file must be seekable to support `read_at`.
+    /// Unlike [`read`], `read_at` will not change the file offset.
+    ///
+    /// [`read`]: FileLike::read
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        return_errno_with_message!(Errno::ESPIPE, "read_at is not supported");
+    }
+
+    /// Write at the given file offset.
+    ///
+    /// The file must be seekable to support `write_at`.
+    /// Unlike [`write`], `write_at` will not change the file offset.
+    /// If the file is append-only, the `offset` will be ignored.
+    ///
+    /// [`write`]: FileLike::write
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        return_errno_with_message!(Errno::ESPIPE, "write_at is not supported");
     }
 
     fn ioctl(&self, cmd: IoctlCmd, arg: usize) -> Result<i32> {
         return_errno_with_message!(Errno::EINVAL, "ioctl is not supported");
-    }
-
-    fn poll(&self, _mask: IoEvents, _poller: Option<&Poller>) -> IoEvents {
-        IoEvents::empty()
     }
 
     fn resize(&self, new_size: usize) -> Result<()> {

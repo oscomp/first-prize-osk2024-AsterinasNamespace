@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+
 use smoltcp::socket::udp::{RecvError, SendError};
 
 use crate::{
@@ -12,12 +13,12 @@ use crate::{
 };
 
 pub struct BoundDatagram {
-    bound_socket: Arc<AnyBoundSocket>,
+    bound_socket: AnyBoundSocket,
     remote_endpoint: Option<IpEndpoint>,
 }
 
 impl BoundDatagram {
-    pub fn new(bound_socket: Arc<AnyBoundSocket>) -> Self {
+    pub fn new(bound_socket: AnyBoundSocket) -> Self {
         Self {
             bound_socket,
             remote_endpoint: None,
@@ -36,11 +37,7 @@ impl BoundDatagram {
         self.remote_endpoint = Some(*endpoint)
     }
 
-    pub fn try_recvfrom(
-        &self,
-        buf: &mut [u8],
-        flags: SendRecvFlags,
-    ) -> Result<(usize, IpEndpoint)> {
+    pub fn try_recv(&self, buf: &mut [u8], _flags: SendRecvFlags) -> Result<(usize, IpEndpoint)> {
         let result = self
             .bound_socket
             .raw_with(|socket: &mut RawUdpSocket| socket.recv_slice(buf));
@@ -52,11 +49,11 @@ impl BoundDatagram {
         }
     }
 
-    pub fn try_sendto(
+    pub fn try_send(
         &self,
         buf: &[u8],
         remote: &IpEndpoint,
-        flags: SendRecvFlags,
+        _flags: SendRecvFlags,
     ) -> Result<usize> {
         let result = self.bound_socket.raw_with(|socket: &mut RawUdpSocket| {
             if socket.payload_send_capacity() < buf.len() {

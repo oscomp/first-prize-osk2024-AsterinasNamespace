@@ -52,7 +52,7 @@ pub fn sys_poll(fds: Vaddr, nfds: u64, timeout: i32) -> Result<SyscallReturn> {
 
 pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>) -> Result<usize> {
     // The main loop of polling
-    let poller = Poller::new();
+    let mut poller = Poller::new();
     loop {
         let mut num_revents = 0;
 
@@ -70,7 +70,7 @@ pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>) -> Result<usize> 
                 file_table.get_file(fd)?.clone()
             };
             let need_poller = if num_revents == 0 {
-                Some(&poller)
+                Some(&mut poller)
             } else {
                 None
             };
@@ -91,7 +91,15 @@ pub fn do_poll(poll_fds: &[PollFd], timeout: Option<Duration>) -> Result<usize> 
         }
 
         if let Some(timeout) = timeout.as_ref() {
-            poller.wait_timeout(timeout)?;
+            match poller.wait_timeout(timeout) {
+                Ok(_) => {}
+                Err(e) if e.error() == Errno::ETIME => {
+                    // The return value is zero if the timeout expires
+                    // before any file descriptors became ready
+                    return Ok(0);
+                }
+                Err(e) => return Err(e),
+            };
         } else {
             poller.wait()?;
         }

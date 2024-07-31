@@ -41,7 +41,7 @@ fn get_ephemeral_iface(remote_ip_addr: &IpAddress) -> Arc<dyn Iface> {
             false
         }
     }) {
-        return iface.upgrade().unwrap().clone();
+        return iface.upgrade().unwrap();
     }
     // FIXME: use the virtio-net as the default interface
     IFACES.lock().get(0).unwrap().clone()
@@ -51,7 +51,7 @@ pub(super) fn bind_socket(
     unbound_socket: Box<AnyUnboundSocket>,
     endpoint: &IpEndpoint,
     can_reuse: bool,
-) -> core::result::Result<Arc<AnyBoundSocket>, (Error, Box<AnyUnboundSocket>)> {
+) -> core::result::Result<AnyBoundSocket, (Error, Box<AnyUnboundSocket>)> {
     let iface = match get_iface_to_bind(&endpoint.addr) {
         Some(iface) => iface,
         None => {

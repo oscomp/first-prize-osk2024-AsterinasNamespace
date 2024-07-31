@@ -2,7 +2,7 @@
 
 use super::SyscallReturn;
 use crate::{
-    fs::file_table::{FdFlags, FileDesc, FileTable},
+    fs::file_table::{FdFlags, FileDesc},
     prelude::*,
     process::ResourceType,
 };
@@ -11,19 +11,8 @@ pub fn sys_dup(old_fd: FileDesc) -> Result<SyscallReturn> {
     debug!("old_fd = {}", old_fd);
 
     let current = current!();
-    let (old_file, new_fd) = {
-        let mut file_table: MutexGuard<FileTable> = current.file_table().lock();
-        let file = file_table.get_file(old_fd)?.clone();
-        // Generate an unsed file descriptor.
-        let new_fd = file_table.get_min_free_fd(0) as FileDesc;
-        (
-            file_table.insert_at(new_fd, file, FdFlags::empty()).clone(),
-            new_fd,
-        )
-    };
-    if let Some(file) = old_file {
-        let _ = file.clean_for_close();
-    }
+    let mut file_table = current.file_table().lock();
+    let new_fd = file_table.dup(old_fd, 0, FdFlags::empty())?;
 
     Ok(SyscallReturn::Return(new_fd as _))
 }
@@ -68,14 +57,10 @@ fn do_dup3(old_fd: FileDesc, new_fd: FileDesc, flags: FdFlags) -> Result<Syscall
     {
         return_errno!(Errno::EBADF);
     }
-    let old_file = {
-        let mut file_table: MutexGuard<FileTable> = current.file_table().lock();
-        let file = file_table.get_file(old_fd)?.clone();
-        file_table.insert_at(new_fd, file, flags).clone()
-    };
-    if let Some(file) = old_file {
-        let _ = file.clean_for_close();
-    }
+
+    let mut file_table = current.file_table().lock();
+    let _ = file_table.close_file(new_fd);
+    let new_fd = file_table.dup(old_fd, new_fd, flags)?;
 
     Ok(SyscallReturn::Return(new_fd as _))
 }

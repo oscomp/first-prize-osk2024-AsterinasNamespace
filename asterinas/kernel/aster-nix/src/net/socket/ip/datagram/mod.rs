@@ -14,14 +14,14 @@ use crate::{
         poll_ifaces,
         socket::{
             util::{
-                copy_packet_from_user, copy_packet_to_user, create_packet_buffer,
+                copy_message_from_user, copy_message_to_user, create_message_buffer,
                 send_recv_flags::SendRecvFlags, socket_addr::SocketAddr, MessageHeader,
             },
             Socket,
         },
     },
     prelude::*,
-    process::signal::{Pollee, Poller},
+    process::signal::{Pollable, Pollee, Poller},
     util::IoVec,
 };
 
@@ -122,20 +122,19 @@ impl DatagramSocket {
         })
     }
 
-    fn try_recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
+    fn try_recv(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
         let inner = self.inner.read();
 
         let Inner::Bound(bound_datagram) = inner.as_ref() else {
             return_errno_with_message!(Errno::EAGAIN, "the socket is not bound");
         };
 
-        let received =
-            bound_datagram
-                .try_recvfrom(buf, flags)
-                .map(|(recv_bytes, remote_endpoint)| {
-                    bound_datagram.update_io_events(&self.pollee);
-                    (recv_bytes, remote_endpoint.into())
-                });
+        let received = bound_datagram
+            .try_recv(buf, flags)
+            .map(|(recv_bytes, remote_endpoint)| {
+                bound_datagram.update_io_events(&self.pollee);
+                (recv_bytes, remote_endpoint.into())
+            });
 
         drop(inner);
         poll_ifaces();
@@ -143,7 +142,15 @@ impl DatagramSocket {
         received
     }
 
-    fn try_sendto(&self, buf: &[u8], remote: &IpEndpoint, flags: SendRecvFlags) -> Result<usize> {
+    fn recv(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
+        if self.is_nonblocking() {
+            self.try_recv(buf, flags)
+        } else {
+            self.wait_events(IoEvents::IN, || self.try_recv(buf, flags))
+        }
+    }
+
+    fn try_send(&self, buf: &[u8], remote: &IpEndpoint, flags: SendRecvFlags) -> Result<usize> {
         let inner = self.inner.read();
 
         let Inner::Bound(bound_datagram) = inner.as_ref() else {
@@ -151,7 +158,7 @@ impl DatagramSocket {
         };
 
         let sent_bytes = bound_datagram
-            .try_sendto(buf, remote, flags)
+            .try_send(buf, remote, flags)
             .map(|sent_bytes| {
                 bound_datagram.update_io_events(&self.pollee);
                 sent_bytes
@@ -163,28 +170,6 @@ impl DatagramSocket {
         sent_bytes
     }
 
-    // TODO: Support timeout
-    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>
-    where
-        F: FnMut() -> Result<R>,
-    {
-        let poller = Poller::new();
-
-        loop {
-            match cond() {
-                Err(err) if err.error() == Errno::EAGAIN => (),
-                result => return result,
-            };
-
-            let events = self.poll(mask, Some(&poller));
-            if !events.is_empty() {
-                continue;
-            }
-
-            poller.wait()?;
-        }
-    }
-
     fn update_io_events(&self) {
         let inner = self.inner.read();
         let Inner::Bound(bound_datagram) = inner.as_ref() else {
@@ -194,22 +179,32 @@ impl DatagramSocket {
     }
 }
 
+impl Pollable for DatagramSocket {
+    fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {
+        self.pollee.poll(mask, poller)
+    }
+}
+
 impl FileLike for DatagramSocket {
     fn read(&self, buf: &mut [u8]) -> Result<usize> {
-        // FIXME: respect flags
+        // TODO: set correct flags
         let flags = SendRecvFlags::empty();
-        let (recv_len, _) = self.recvfrom(buf, flags)?;
-        Ok(recv_len)
+        self.recv(buf, flags).map(|(len, _)| len)
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize> {
-        // FIXME: set correct flags
-        let flags = SendRecvFlags::empty();
-        self.sendto(buf, None, flags)
-    }
+        let remote = self.remote_endpoint().ok_or_else(|| {
+            Error::with_message(
+                Errno::EDESTADDRREQ,
+                "the destination address is not specified",
+            )
+        })?;
 
-    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {
-        self.pollee.poll(mask, poller)
+        // TODO: Set correct flags
+        let flags = SendRecvFlags::empty();
+
+        // TODO: Block if send buffer is full
+        self.try_send(buf, &remote, flags)
     }
 
     fn as_socket(self: Arc<Self>) -> Option<Arc<dyn Socket>> {
@@ -217,6 +212,7 @@ impl FileLike for DatagramSocket {
     }
 
     fn status_flags(&self) -> StatusFlags {
+        // TODO: when we fully support O_ASYNC, return the flag
         if self.is_nonblocking() {
             StatusFlags::O_NONBLOCK
         } else {
@@ -284,7 +280,7 @@ impl Socket for DatagramSocket {
     fn addr(&self) -> Result<SocketAddr> {
         let inner = self.inner.read();
         match inner.as_ref() {
-            Inner::Unbound(unbound_datagram) => Ok(UNSPECIFIED_LOCAL_ENDPOINT.into()),
+            Inner::Unbound(_) => Ok(UNSPECIFIED_LOCAL_ENDPOINT.into()),
             Inner::Bound(bound_datagram) => Ok(bound_datagram.local_endpoint().into()),
         }
     }
@@ -295,26 +291,21 @@ impl Socket for DatagramSocket {
             .ok_or_else(|| Error::with_message(Errno::ENOTCONN, "the socket is not connected"))
     }
 
-    // FIXME: respect RecvFromFlags
-    fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
-        debug_assert!(flags.is_all_supported());
-
-        if self.is_nonblocking() {
-            self.try_recvfrom(buf, flags)
-        } else {
-            self.wait_events(IoEvents::IN, || self.try_recvfrom(buf, flags))
-        }
-    }
-
-    fn sendto(
+    fn sendmsg(
         &self,
-        buf: &[u8],
-        remote: Option<SocketAddr>,
+        io_vecs: &[IoVec],
+        message_header: MessageHeader,
         flags: SendRecvFlags,
     ) -> Result<usize> {
+        // TODO: Deal with flags
         debug_assert!(flags.is_all_supported());
 
-        let remote_endpoint = match remote {
+        let MessageHeader {
+            addr,
+            control_message,
+        } = message_header;
+
+        let remote_endpoint = match addr {
             Some(remote_addr) => {
                 let endpoint = remote_addr.try_into()?;
                 self.try_bind_empheral(&endpoint)?;
@@ -328,51 +319,40 @@ impl Socket for DatagramSocket {
             })?,
         };
 
-        // TODO: Block if the send buffer is full
-        self.try_sendto(buf, &remote_endpoint, flags)
-    }
-
-    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {
-        let MessageHeader {
-            addr,
-            io_vecs,
-            control_message,
-        } = msg_hdr;
-
         if control_message.is_some() {
-            // TODO: support sending control message
+            // TODO: Support sending control message
             warn!("sending control message is not supported");
         }
 
-        let packet = copy_packet_from_user(&io_vecs);
+        let buf = copy_message_from_user(io_vecs);
 
-        let sent_bytes = self.sendto(&packet, addr, flags)?;
-        poll_ifaces();
-
-        Ok(sent_bytes)
+        // TODO: Block if the send buffer is full
+        self.try_send(&buf, &remote_endpoint, flags)
     }
 
-    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {
-        // FIXME: deal with flags
+    fn recvmsg(&self, io_vecs: &[IoVec], flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {
+        // TODO: Deal with flags
+        debug_assert!(flags.is_all_supported());
 
-        let mut packet_buffer = create_packet_buffer(&dst);
+        let mut buf = create_message_buffer(io_vecs);
 
-        let (packet_len, peer_addr) = self.recvfrom(&mut packet_buffer, flags)?;
+        let (received_bytes, peer_addr) = self.recv(&mut buf, flags)?;
 
         let copied_bytes = {
-            let packet = &packet_buffer[..packet_len];
-            copy_packet_to_user(&dst, packet)
+            let message = &buf[..received_bytes];
+            copy_message_to_user(io_vecs, message)
         };
 
-        // TODO: receive control message
-        let msg_hdr = MessageHeader::new(Some(peer_addr), dst, None);
+        // TODO: Receive control message
 
-        Ok((copied_bytes, msg_hdr))
+        let message_header = MessageHeader::new(Some(peer_addr), None);
+
+        Ok((copied_bytes, message_header))
     }
 }
 
 impl Observer<()> for DatagramSocket {
-    fn on_events(&self, events: &()) {
+    fn on_events(&self, _events: &()) {
         self.update_io_events();
     }
 }

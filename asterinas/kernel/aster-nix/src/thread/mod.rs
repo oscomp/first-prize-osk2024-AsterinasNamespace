@@ -4,7 +4,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use aster_frame::task::Task;
+use ostd::task::Task;
 
 use self::status::{AtomicThreadStatus, ThreadStatus};
 use crate::prelude::*;
@@ -50,28 +50,29 @@ impl Thread {
         }
     }
 
-    pub fn current() -> Arc<Self> {
-        let task = Task::current();
-        let thread = task
+    /// Returns the current thread, or `None` if the current task is not associated with a thread.
+    ///
+    /// Except for unit tests, all tasks should be associated with threads. This method is useful
+    /// when writing code that can be called directly by unit tests. If this isn't the case,
+    /// consider using [`current_thread!`] instead.
+    pub fn current() -> Option<Arc<Self>> {
+        Task::current()
             .data()
-            .downcast_ref::<Weak<Thread>>()
-            .expect("[Internal Error] task data should points to weak<thread>");
-        thread
+            .downcast_ref::<Weak<Thread>>()?
             .upgrade()
-            .expect("[Internal Error] current thread cannot be None")
     }
 
     pub(in crate::thread) fn task(&self) -> &Arc<Task> {
         &self.task
     }
 
-    /// Run this thread at once.
+    /// Runs this thread at once.
     pub fn run(&self) {
         self.set_status(ThreadStatus::Running);
         self.task.run();
     }
 
-    pub fn exit(&self) {
+    pub(super) fn exit(&self) {
         self.set_status(ThreadStatus::Exited);
     }
 
@@ -98,14 +99,16 @@ impl Thread {
         self.tid
     }
 
-    // The return type must be borrowed box, otherwise the downcast_ref will fail
+    /// Returns the associated data.
+    ///
+    /// The return type must be borrowed box, otherwise the `downcast_ref` will fail.
     #[allow(clippy::borrowed_box)]
     pub fn data(&self) -> &Box<dyn Send + Sync + Any> {
         &self.data
     }
 }
 
-/// allocate a new pid for new process
+/// Allocates a new tid for the new thread
 pub fn allocate_tid() -> Tid {
     TID_ALLOCATOR.fetch_add(1, Ordering::SeqCst)
 }

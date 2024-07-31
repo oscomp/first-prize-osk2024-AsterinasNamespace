@@ -4,14 +4,14 @@ use alloc::{boxed::Box, fmt::Debug, string::ToString, sync::Arc, vec::Vec};
 use core::hint::spin_loop;
 
 use aster_console::{AnyConsoleDevice, ConsoleCallback};
-use aster_frame::{
-    io_mem::IoMem,
-    sync::{RwLock, SpinLock},
-    trap::TrapFrame,
-    vm::{DmaDirection, DmaStream, DmaStreamSlice, VmAllocOptions, VmReader},
-};
 use aster_util::safe_ptr::SafePtr;
 use log::debug;
+use ostd::{
+    io_mem::IoMem,
+    mm::{DmaDirection, DmaStream, DmaStreamSlice, FrameAllocOptions, VmReader},
+    sync::{RwLock, SpinLock},
+    trap::TrapFrame,
+};
 
 use super::{config::VirtioConsoleConfig, DEVICE_NAME};
 use crate::{
@@ -87,12 +87,12 @@ impl ConsoleDevice {
             SpinLock::new(VirtQueue::new(TRANSMIT0_QUEUE_INDEX, 2, transport.as_mut()).unwrap());
 
         let send_buffer = {
-            let vm_segment = VmAllocOptions::new(1).alloc_contiguous().unwrap();
+            let vm_segment = FrameAllocOptions::new(1).alloc_contiguous().unwrap();
             DmaStream::map(vm_segment, DmaDirection::ToDevice, false).unwrap()
         };
 
         let receive_buffer = {
-            let vm_segment = VmAllocOptions::new(1).alloc_contiguous().unwrap();
+            let vm_segment = FrameAllocOptions::new(1).alloc_contiguous().unwrap();
             DmaStream::map(vm_segment, DmaDirection::FromDevice, false).unwrap()
         };
 
@@ -106,14 +106,7 @@ impl ConsoleDevice {
             callbacks: RwLock::new(Vec::new()),
         });
 
-        let mut receive_queue = device.receive_queue.lock_irq_disabled();
-        receive_queue
-            .add_dma_buf(&[], &[&device.receive_buffer])
-            .unwrap();
-        if receive_queue.should_notify() {
-            receive_queue.notify();
-        }
-        drop(receive_queue);
+        device.activate_receive_buffer(&mut device.receive_queue.lock_irq_disabled());
 
         // Register irq callbacks
         let mut transport = device.transport.lock_irq_disabled();
@@ -137,21 +130,34 @@ impl ConsoleDevice {
 
     fn handle_recv_irq(&self) {
         let mut receive_queue = self.receive_queue.lock_irq_disabled();
-        if !receive_queue.can_pop() {
+
+        let Ok((_, len)) = receive_queue.pop_used() else {
             return;
-        }
-        let (_, len) = receive_queue.pop_used().unwrap();
+        };
         self.receive_buffer.sync(0..len as usize).unwrap();
 
         let callbacks = self.callbacks.read_irq_disabled();
-
         for callback in callbacks.iter() {
             let reader = self.receive_buffer.reader().unwrap().limit(len as usize);
             callback(reader);
         }
+        drop(callbacks);
+
+        self.activate_receive_buffer(&mut receive_queue);
+    }
+
+    fn activate_receive_buffer(&self, receive_queue: &mut VirtQueue) {
         receive_queue
-            .add_dma_buf(&[], &[&self.receive_buffer])
+            // We limit the buffer length to one to work around a QEMU bug that causes incorrect
+            // results when pasting more than 32 bytes into the virtio console. This has no
+            // performance penalty, since QEMU always gets one byte at a time, regardless of
+            // whether we have this limit or not.
+            //
+            // For the QEMU bug, see details at
+            // <https://lore.kernel.org/qemu-devel/20240707111940.232549-3-lrh2000@pku.edu.cn/T/#u>.
+            .add_dma_buf(&[], &[&DmaStreamSlice::new(&self.receive_buffer, 0, 1)])
             .unwrap();
+
         if receive_queue.should_notify() {
             receive_queue.notify();
         }

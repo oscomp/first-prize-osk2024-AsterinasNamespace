@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+#![allow(unused_variables)]
+
 use core::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -14,7 +17,7 @@ use crate::{
         utils::{FileSystem, Inode, InodeMode, InodeType, Metadata, NAME_MAX},
     },
     prelude::*,
-    process::{Gid, Uid},
+    process::{Gid, Process, Uid},
 };
 
 lazy_static! {
@@ -27,6 +30,7 @@ pub struct Dentry_ {
     name_and_parent: RwLock<Option<(String, Arc<Dentry_>)>>,
     this: Weak<Dentry_>,
     children: Mutex<Children>,
+    mountpoint_count: AtomicU8,
     flags: AtomicU32,
 }
 
@@ -45,13 +49,14 @@ impl Dentry_ {
     fn new(inode: Arc<dyn Inode>, options: DentryOptions) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
             inode,
-            flags: AtomicU32::new(DentryFlags::empty().bits()),
             name_and_parent: match options {
                 DentryOptions::Leaf(name_and_parent) => RwLock::new(Some(name_and_parent)),
                 _ => RwLock::new(None),
             },
             this: weak_self.clone(),
             children: Mutex::new(Children::new()),
+            mountpoint_count: AtomicU8::new(0),
+            flags: AtomicU32::new(DentryFlags::empty().bits()),
         })
     }
 
@@ -95,17 +100,23 @@ impl Dentry_ {
         &self.inode
     }
 
+    /// Get the mountpoint count.
+    fn mountpoint_count(&self) -> u8 {
+        self.mountpoint_count.load(Ordering::Acquire)
+    }
+
     /// Get the DentryFlags.
     fn flags(&self) -> DentryFlags {
         let flags = self.flags.load(Ordering::Relaxed);
         DentryFlags::from_bits(flags).unwrap()
     }
 
-    /// Check if the Dentry_ is a subdir of the given Dentry_.
-    pub fn is_subdir(&self, dentry: Arc<Self>) -> bool {
+    /// Check if this dentry is a descendant (child, grandchild, or
+    /// great-grandchild, etc.) of another dentry.
+    pub fn is_descendant_of(&self, ancestor: &Arc<Self>) -> bool {
         let mut parent = self.parent();
         while let Some(p) = parent {
-            if Arc::ptr_eq(&p, &dentry) {
+            if Arc::ptr_eq(&p, ancestor) {
                 return true;
             }
             parent = p.parent();
@@ -118,13 +129,17 @@ impl Dentry_ {
     }
 
     pub fn set_mountpoint_dentry(&self) {
+        self.mountpoint_count.fetch_add(1, Ordering::AcqRel);
         self.flags
             .fetch_or(DentryFlags::MOUNTED.bits(), Ordering::Release);
     }
 
     pub fn clear_mountpoint(&self) {
-        self.flags
-            .fetch_and(!(DentryFlags::MOUNTED.bits()), Ordering::Release);
+        self.mountpoint_count.fetch_sub(1, Ordering::AcqRel);
+        if self.mountpoint_count() == 0 {
+            self.flags
+                .fetch_and(!(DentryFlags::MOUNTED.bits()), Ordering::Release);
+        }
     }
 
     /// Currently, the root Dentry_ of a fs is the root of a mount.
@@ -161,7 +176,7 @@ impl Dentry_ {
     }
 
     /// Lookup a Dentry_ from filesystem.
-    pub fn lookuop_via_fs(&self, name: &str) -> Result<Arc<Dentry_>> {
+    pub fn lookup_via_fs(&self, name: &str) -> Result<Arc<Dentry_>> {
         let mut children = self.children.lock();
         let inode = self.inode.lookup(name)?;
         let inner = Self::new(
@@ -295,7 +310,8 @@ impl Dentry_ {
 #[inherit_methods(from = "self.inode")]
 impl Dentry_ {
     pub fn fs(&self) -> Arc<dyn FileSystem>;
-    pub fn sync(&self) -> Result<()>;
+    pub fn sync_all(&self) -> Result<()>;
+    pub fn sync_data(&self) -> Result<()>;
     pub fn metadata(&self) -> Metadata;
     pub fn type_(&self) -> InodeType;
     pub fn mode(&self) -> Result<InodeMode>;
@@ -310,6 +326,8 @@ impl Dentry_ {
     pub fn set_atime(&self, time: Duration);
     pub fn mtime(&self) -> Duration;
     pub fn set_mtime(&self, time: Duration);
+    pub fn ctime(&self) -> Duration;
+    pub fn set_ctime(&self, time: Duration);
 }
 
 impl Debug for Dentry_ {
@@ -476,7 +494,7 @@ impl Dentry {
                 match children_inner {
                     Some(inner) => Self::new(self.mount_node().clone(), inner.clone()),
                     None => {
-                        let fs_inner = self.inner.lookuop_via_fs(name)?;
+                        let fs_inner = self.inner.lookup_via_fs(name)?;
                         Self::new(self.mount_node().clone(), fs_inner.clone())
                     }
                 }
@@ -568,10 +586,10 @@ impl Dentry {
         }
     }
 
-    /// Make this Dentry' inner to be a mountpoint,
+    /// Make this Dentry's inner to be a mountpoint,
     /// and set the mountpoint of the child mount to this Dentry's inner.
-    pub fn set_mountpoint(&self, child_mount: Arc<MountNode>) {
-        child_mount.set_mountpoint_dentry(self.inner.clone());
+    pub(super) fn set_mountpoint(&self, child_mount: Arc<MountNode>) {
+        child_mount.set_mountpoint_dentry(&self.inner);
         self.inner.set_mountpoint_dentry();
     }
 
@@ -597,7 +615,7 @@ impl Dentry {
     /// Unmount and return the mounted child mount.
     ///
     /// Note that the root mount cannot be unmounted.
-    pub fn umount(&self) -> Result<Arc<MountNode>> {
+    pub fn unmount(&self) -> Result<Arc<MountNode>> {
         if !self.inner.is_root_of_mount() {
             return_errno_with_message!(Errno::EINVAL, "not mounted");
         }
@@ -610,8 +628,8 @@ impl Dentry {
         let mountpoint_mount_node = mount_node.parent().unwrap().upgrade().unwrap();
         let mountpoint = Self::new(mountpoint_mount_node.clone(), mountpoint_dentry.clone());
 
-        let child_mount = mountpoint_mount_node.umount(&mountpoint)?;
-        // mountpoint_dentry.clear_mountpoint();
+        let child_mount = mountpoint_mount_node.unmount(&mountpoint)?;
+        mountpoint_dentry.clear_mountpoint();
         Ok(child_mount)
     }
 
@@ -647,12 +665,29 @@ impl Dentry {
         self.inner.rename(old_name, &new_dir.inner, new_name)
     }
 
-    pub fn do_loopback(&self, recursive: bool) -> Arc<MountNode> {
-        if recursive {
-            self.mount_node.copy_mount_node_tree(self.inner.clone())
-        } else {
-            self.mount_node.clone_mount_node(self.inner.clone())
-        }
+    /// Bind mount the Dentry to the destination Dentry.
+    ///
+    /// If recursive is true, it will bind mount the whole mount tree
+    /// to the destination Dentry. Otherwise, it will only bind mount
+    /// the root mount node.
+    pub fn bind_mount_to(&self, dst_dentry: &Arc<Self>, recursive: bool) -> Result<()> {
+        let src_mount = self
+            .mount_node
+            .clone_mount_node_tree(&self.inner, recursive);
+        src_mount.graft_mount_node_tree(dst_dentry)?;
+        Ok(())
+    }
+
+    /// Move process's root from this mount node to another.
+    pub(super) fn move_root(&self, mount_node: &Arc<MountNode>, process: &Arc<Process>) {
+        let root_dentry = Self::new(mount_node.clone(), self.inner.clone());
+        process.fs().write().set_root(root_dentry);
+    }
+
+    /// Move process's cwd from this mount node to another.
+    pub(super) fn move_cwd(&self, mount_node: &Arc<MountNode>, process: &Arc<Process>) {
+        let cwd_dentry = Self::new(mount_node.clone(), self.inner.clone());
+        process.fs().write().set_cwd(cwd_dentry);
     }
 
     /// Get the arc reference to self.
@@ -664,24 +699,13 @@ impl Dentry {
     pub fn mount_node(&self) -> &Arc<MountNode> {
         &self.mount_node
     }
-
-    pub fn move_root(&self, mount_node: Arc<MountNode>) {
-        let current = current!();
-        let root_dentry = Self::new(mount_node.clone(), self.inner.clone());
-        current.fs().write().set_root(root_dentry.clone());
-    }
-
-    pub fn move_cwd(&self, mount_node: Arc<MountNode>) {
-        let current = current!();
-        let cwd_dentry = Self::new(mount_node.clone(), self.inner.clone());
-        current.fs().write().set_cwd(cwd_dentry.clone());
-    }
 }
 
 #[inherit_methods(from = "self.inner")]
 impl Dentry {
     pub fn fs(&self) -> Arc<dyn FileSystem>;
-    pub fn sync(&self) -> Result<()>;
+    pub fn sync_all(&self) -> Result<()>;
+    pub fn sync_data(&self) -> Result<()>;
     pub fn metadata(&self) -> Metadata;
     pub fn type_(&self) -> InodeType;
     pub fn mode(&self) -> Result<InodeMode>;
@@ -696,6 +720,8 @@ impl Dentry {
     pub fn set_atime(&self, time: Duration);
     pub fn mtime(&self) -> Duration;
     pub fn set_mtime(&self, time: Duration);
+    pub fn ctime(&self) -> Duration;
+    pub fn set_ctime(&self, time: Duration);
     pub fn key(&self) -> DentryKey;
     pub fn inode(&self) -> &Arc<dyn Inode>;
     pub fn is_root_of_mount(&self) -> bool;

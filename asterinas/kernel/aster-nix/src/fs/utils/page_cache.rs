@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::ops::Range;
+#![allow(dead_code)]
 
+use core::{iter, ops::Range};
+
+use align_ext::AlignExt;
 use aster_block::bio::{BioStatus, BioWaiter};
-use aster_frame::vm::{VmAllocOptions, VmFrame};
 use aster_rights::Full;
 use lru::LruCache;
+use ostd::mm::{Frame, FrameAllocOptions, VmIo};
 
 use crate::{
     prelude::*,
@@ -64,6 +67,51 @@ impl PageCache {
     pub fn backend(&self) -> Arc<dyn PageCacheBackend> {
         self.manager.backend()
     }
+
+    /// Resizes the current page cache to a target size.
+    pub fn resize(&self, new_size: usize) -> Result<()> {
+        // If the new size is smaller and not page-aligned,
+        // first zero the gap between the new size and the
+        // next page boundry (or the old size), if such a gap exists.
+        let old_size = self.pages.size();
+        if old_size > new_size && new_size % PAGE_SIZE != 0 {
+            let gap_size = old_size.min(new_size.align_up(PAGE_SIZE)) - new_size;
+            if gap_size > 0 {
+                self.fill_zeros(new_size..new_size + gap_size)?;
+            }
+        }
+        self.pages.resize(new_size)
+    }
+
+    /// Fill the specified range with zeros in the page cache.
+    pub fn fill_zeros(&self, range: Range<usize>) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let (start, end) = (range.start, range.end);
+
+        // Write zeros to the first partial page if any
+        let first_page_end = start.align_up(PAGE_SIZE);
+        if first_page_end > start {
+            let zero_len = first_page_end.min(end) - start;
+            self.pages()
+                .write_vals(start, iter::repeat_n(&0, zero_len), 0)?;
+        }
+
+        // Write zeros to the last partial page if any
+        let last_page_start = end.align_down(PAGE_SIZE);
+        if last_page_start < end && last_page_start >= start {
+            let zero_len = end - last_page_start;
+            self.pages()
+                .write_vals(last_page_start, iter::repeat_n(&0, zero_len), 0)?;
+        }
+
+        for offset in (first_page_end..last_page_start).step_by(PAGE_SIZE) {
+            self.pages()
+                .write_vals(offset, iter::repeat_n(&0, PAGE_SIZE), 0)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PageCache {
@@ -85,9 +133,196 @@ impl Debug for PageCache {
     }
 }
 
+struct ReadaheadWindow {
+    /// The window.
+    window: Range<usize>,
+    /// Look ahead position in the current window, where the readahead is triggered.
+    /// TODO: We set the `lookahead_index` to the start of the window for now.
+    /// This should be adjustable by the user.
+    lookahead_index: usize,
+}
+
+impl ReadaheadWindow {
+    pub fn new(window: Range<usize>) -> Self {
+        let lookahead_index = window.start;
+        Self {
+            window,
+            lookahead_index,
+        }
+    }
+
+    /// Gets the next readahead window.
+    /// Most of the time, we push the window forward and double its size.
+    ///
+    /// The `max_size` is the maximum size of the window.
+    /// The `max_page` is the total page number of the file, and the window should not
+    /// exceed the scope of the file.
+    pub fn next(&self, max_size: usize, max_page: usize) -> Self {
+        let new_start = self.window.end;
+        let cur_size = self.window.end - self.window.start;
+        let new_size = (cur_size * 2).min(max_size).min(max_page - new_start);
+        Self {
+            window: new_start..(new_start + new_size),
+            lookahead_index: new_start,
+        }
+    }
+
+    pub fn lookahead_index(&self) -> usize {
+        self.lookahead_index
+    }
+
+    pub fn readahead_index(&self) -> usize {
+        self.window.end
+    }
+
+    pub fn readahead_range(&self) -> Range<usize> {
+        self.window.clone()
+    }
+}
+
+struct ReadaheadState {
+    /// Current readahead window.
+    ra_window: Option<ReadaheadWindow>,
+    /// Maximum window size.
+    max_size: usize,
+    /// The last page visited, used to determine sequential I/O.
+    prev_page: Option<usize>,
+    /// Readahead requests waiter.
+    waiter: BioWaiter,
+}
+
+impl ReadaheadState {
+    const INIT_WINDOW_SIZE: usize = 4;
+    const DEFAULT_MAX_SIZE: usize = 32;
+
+    pub fn new() -> Self {
+        Self {
+            ra_window: None,
+            max_size: Self::DEFAULT_MAX_SIZE,
+            prev_page: None,
+            waiter: BioWaiter::new(),
+        }
+    }
+
+    /// Sets the maximum readahead window size.
+    pub fn set_max_window_size(&mut self, size: usize) {
+        self.max_size = size;
+    }
+
+    fn is_sequential(&self, idx: usize) -> bool {
+        if let Some(prev) = self.prev_page {
+            idx == prev || idx == prev + 1
+        } else {
+            false
+        }
+    }
+
+    /// The number of bio requests in waiter.
+    /// This number will be zero if there are no previous readahead.
+    pub fn request_number(&self) -> usize {
+        self.waiter.nreqs()
+    }
+
+    /// Checks for the previous readahead.
+    /// Returns true if the previous readahead has been completed.
+    pub fn prev_readahead_is_completed(&self) -> bool {
+        let nreqs = self.request_number();
+        if nreqs == 0 {
+            return false;
+        }
+
+        for i in 0..nreqs {
+            if self.waiter.status(i) == BioStatus::Submit {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Waits for the previous readahead.
+    pub fn wait_for_prev_readahead(
+        &mut self,
+        pages: &mut MutexGuard<LruCache<usize, Page>>,
+    ) -> Result<()> {
+        if matches!(self.waiter.wait(), Some(BioStatus::Complete)) {
+            let Some(window) = &self.ra_window else {
+                return_errno!(Errno::EINVAL)
+            };
+            for idx in window.readahead_range() {
+                if let Some(page) = pages.get_mut(&idx) {
+                    page.set_state(PageState::UpToDate);
+                }
+            }
+            self.waiter.clear();
+        } else {
+            return_errno!(Errno::EIO)
+        }
+
+        Ok(())
+    }
+
+    /// Determines whether a new readahead should be performed.
+    /// We only consider readahead for sequential I/O now.
+    /// There should be at most one in-progress readahead.
+    pub fn should_readahead(&self, idx: usize, max_page: usize) -> bool {
+        if self.request_number() == 0 && self.is_sequential(idx) {
+            if let Some(cur_window) = &self.ra_window {
+                let trigger_readahead =
+                    idx == cur_window.lookahead_index() || idx == cur_window.readahead_index();
+                let next_window_exist = cur_window.readahead_range().end < max_page;
+                trigger_readahead && next_window_exist
+            } else {
+                let new_window_start = idx + 1;
+                new_window_start < max_page
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Setup the new readahead window.
+    pub fn setup_window(&mut self, idx: usize, max_page: usize) {
+        let new_window = if let Some(cur_window) = &self.ra_window {
+            cur_window.next(self.max_size, max_page)
+        } else {
+            let start_idx = idx + 1;
+            let init_size = Self::INIT_WINDOW_SIZE.min(self.max_size);
+            let end_idx = (start_idx + init_size).min(max_page);
+            ReadaheadWindow::new(start_idx..end_idx)
+        };
+        self.ra_window = Some(new_window);
+    }
+
+    /// Conducts the new readahead.
+    /// Sends the relevant read request and sets the relevant page in the page cache to `Uninit`.
+    pub fn conduct_readahead(
+        &mut self,
+        pages: &mut MutexGuard<LruCache<usize, Page>>,
+        backend: Arc<dyn PageCacheBackend>,
+    ) -> Result<()> {
+        let Some(window) = &self.ra_window else {
+            return_errno!(Errno::EINVAL)
+        };
+        for async_idx in window.readahead_range() {
+            let mut async_page = Page::alloc()?;
+            let pg_waiter = backend.read_page(async_idx, async_page.frame())?;
+            self.waiter.concat(pg_waiter);
+            async_page.set_state(PageState::Uninit);
+            pages.put(async_idx, async_page);
+        }
+        Ok(())
+    }
+
+    /// Sets the last page visited.
+    pub fn set_prev_page(&mut self, idx: usize) {
+        self.prev_page = Some(idx);
+    }
+}
+
 struct PageCacheManager {
     pages: Mutex<LruCache<usize, Page>>,
     backend: Weak<dyn PageCacheBackend>,
+    ra_state: Mutex<ReadaheadState>,
 }
 
 impl PageCacheManager {
@@ -95,6 +330,7 @@ impl PageCacheManager {
         Self {
             pages: Mutex::new(LruCache::unbounded()),
             backend,
+            ra_state: Mutex::new(ReadaheadState::new()),
         }
     }
 
@@ -113,32 +349,80 @@ impl PageCacheManager {
     pub fn evict_range(&self, range: Range<usize>) -> Result<()> {
         let page_idx_range = get_page_idx_range(&range);
 
-        //TODO: When there are many pages, we should submit them in batches of folios rather than all at once.
-        let mut indices_and_waiters: Vec<(usize, BioWaiter)> = Vec::new();
-
-        for idx in page_idx_range {
-            if let Some(page) = self.pages.lock().get_mut(&idx) {
-                if let PageState::Dirty = page.state() {
-                    let backend = self.backend();
-                    if idx < backend.npages() {
-                        indices_and_waiters.push((idx, backend.write_page(idx, page.frame())?));
-                    }
+        let mut bio_waiter = BioWaiter::new();
+        let mut pages = self.pages.lock();
+        let backend = self.backend();
+        let backend_npages = backend.npages();
+        for idx in page_idx_range.start..page_idx_range.end {
+            if let Some(page) = pages.peek(&idx) {
+                if *page.state() == PageState::Dirty && idx < backend_npages {
+                    let waiter = backend.write_page(idx, page.frame())?;
+                    bio_waiter.concat(waiter);
                 }
             }
         }
 
-        for (idx, waiter) in indices_and_waiters.iter() {
-            if matches!(waiter.wait(), Some(BioStatus::Complete)) {
-                if let Some(page) = self.pages.lock().get_mut(idx) {
-                    page.set_state(PageState::UpToDate)
-                }
-            } else {
-                // TODO: We may need an error handler here.
-                return_errno!(Errno::EIO)
-            }
+        if !matches!(bio_waiter.wait(), Some(BioStatus::Complete)) {
+            // Do not allow partial failure
+            return_errno!(Errno::EIO);
         }
 
+        for (_, page) in pages
+            .iter_mut()
+            .filter(|(idx, _)| page_idx_range.contains(idx))
+        {
+            page.set_state(PageState::UpToDate);
+        }
         Ok(())
+    }
+
+    fn ondemand_readahead(&self, idx: usize) -> Result<Frame> {
+        let mut pages = self.pages.lock();
+        let mut ra_state = self.ra_state.lock();
+        let backend = self.backend();
+        // Checks for the previous readahead.
+        if ra_state.prev_readahead_is_completed() {
+            ra_state.wait_for_prev_readahead(&mut pages)?;
+        }
+        // There are three possible conditions that could be encountered upon reaching here.
+        // 1. The requested page is ready for read in page cache.
+        // 2. The requested page is in previous readahead range, not ready for now.
+        // 3. The requested page is on disk, need a sync read operation here.
+        let frame = if let Some(page) = pages.get(&idx) {
+            // Cond 1 & 2.
+            if let PageState::Uninit = page.state() {
+                // Cond 2: We should wait for the previous readahead.
+                // If there is no previous readahead, an error must have occurred somewhere.
+                if ra_state.request_number() == 0 {
+                    return_errno!(Errno::EINVAL)
+                }
+                ra_state.wait_for_prev_readahead(&mut pages)?;
+                pages.get(&idx).unwrap().frame().clone()
+            } else {
+                // Cond 1.
+                page.frame().clone()
+            }
+        } else {
+            // Cond 3.
+            // Conducts the sync read operation.
+            let page = if idx < backend.npages() {
+                let mut page = Page::alloc()?;
+                backend.read_page_sync(idx, page.frame())?;
+                page.set_state(PageState::UpToDate);
+                page
+            } else {
+                Page::alloc_zero()?
+            };
+            let frame = page.frame().clone();
+            pages.put(idx, page);
+            frame
+        };
+        if ra_state.should_readahead(idx, backend.npages()) {
+            ra_state.setup_window(idx, backend.npages());
+            ra_state.conduct_readahead(&mut pages, backend)?;
+        }
+        ra_state.set_prev_page(idx);
+        Ok(frame)
     }
 }
 
@@ -151,25 +435,8 @@ impl Debug for PageCacheManager {
 }
 
 impl Pager for PageCacheManager {
-    fn commit_page(&self, idx: usize) -> Result<VmFrame> {
-        if let Some(page) = self.pages.lock().get(&idx) {
-            return Ok(page.frame.clone());
-        }
-
-        //Multiple threads may commit the same page, but the result is ok.
-        let backend = self.backend();
-        let page = if idx < backend.npages() {
-            let mut page = Page::alloc()?;
-            backend.read_page_sync(idx, page.frame())?;
-            page.set_state(PageState::UpToDate);
-
-            page
-        } else {
-            Page::alloc_zero()?
-        };
-        let frame = page.frame().clone();
-        self.pages.lock().put(idx, page);
-        Ok(frame)
+    fn commit_page(&self, idx: usize) -> Result<Frame> {
+        self.ondemand_readahead(idx)
     }
 
     fn update_page(&self, idx: usize) -> Result<()> {
@@ -198,17 +465,26 @@ impl Pager for PageCacheManager {
 
         Ok(())
     }
+
+    fn commit_overwrite(&self, idx: usize) -> Result<Frame> {
+        if let Some(page) = self.pages.lock().get(&idx) {
+            return Ok(page.frame.clone());
+        }
+
+        let page = Page::alloc_zero()?;
+        Ok(self.pages.lock().get_or_insert(idx, || page).frame.clone())
+    }
 }
 
 #[derive(Debug)]
 struct Page {
-    frame: VmFrame,
+    frame: Frame,
     state: PageState,
 }
 
 impl Page {
     pub fn alloc() -> Result<Self> {
-        let frame = VmAllocOptions::new(1).uninit(true).alloc_single()?;
+        let frame = FrameAllocOptions::new(1).uninit(true).alloc_single()?;
         Ok(Self {
             frame,
             state: PageState::Uninit,
@@ -216,14 +492,14 @@ impl Page {
     }
 
     pub fn alloc_zero() -> Result<Self> {
-        let frame = VmAllocOptions::new(1).alloc_single()?;
+        let frame = FrameAllocOptions::new(1).alloc_single()?;
         Ok(Self {
             frame,
             state: PageState::Dirty,
         })
     }
 
-    pub fn frame(&self) -> &VmFrame {
+    pub fn frame(&self) -> &Frame {
         &self.frame
     }
 
@@ -236,7 +512,7 @@ impl Page {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageState {
     /// `Uninit` indicates a new allocated page which content has not been initialized.
     /// The page is available to write, not available to read.
@@ -252,16 +528,16 @@ enum PageState {
 /// This trait represents the backend for the page cache.
 pub trait PageCacheBackend: Sync + Send {
     /// Reads a page from the backend asynchronously.
-    fn read_page(&self, idx: usize, frame: &VmFrame) -> Result<BioWaiter>;
+    fn read_page(&self, idx: usize, frame: &Frame) -> Result<BioWaiter>;
     /// Writes a page to the backend asynchronously.
-    fn write_page(&self, idx: usize, frame: &VmFrame) -> Result<BioWaiter>;
+    fn write_page(&self, idx: usize, frame: &Frame) -> Result<BioWaiter>;
     /// Returns the number of pages in the backend.
     fn npages(&self) -> usize;
 }
 
 impl dyn PageCacheBackend {
     /// Reads a page from the backend synchronously.
-    fn read_page_sync(&self, idx: usize, frame: &VmFrame) -> Result<()> {
+    fn read_page_sync(&self, idx: usize, frame: &Frame) -> Result<()> {
         let waiter = self.read_page(idx, frame)?;
         match waiter.wait() {
             Some(BioStatus::Complete) => Ok(()),
@@ -269,7 +545,7 @@ impl dyn PageCacheBackend {
         }
     }
     /// Writes a page to the backend synchronously.
-    fn write_page_sync(&self, idx: usize, frame: &VmFrame) -> Result<()> {
+    fn write_page_sync(&self, idx: usize, frame: &Frame) -> Result<()> {
         let waiter = self.write_page(idx, frame)?;
         match waiter.wait() {
             Some(BioStatus::Complete) => Ok(()),

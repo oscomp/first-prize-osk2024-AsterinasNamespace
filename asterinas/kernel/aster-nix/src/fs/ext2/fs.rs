@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+
 use super::{
     block_group::{BlockGroup, RawGroupDescriptor},
     block_ptr::Ext2Bid,
@@ -21,7 +23,7 @@ pub struct Ext2 {
     blocks_per_group: Ext2Bid,
     inode_size: usize,
     block_size: usize,
-    group_descriptors_segment: VmSegment,
+    group_descriptors_segment: Segment,
     self_ref: Weak<Self>,
 }
 
@@ -34,13 +36,17 @@ impl Ext2 {
             let raw_super_block = block_device.read_val::<RawSuperBlock>(SUPER_BLOCK_OFFSET)?;
             SuperBlock::try_from(raw_super_block)?
         };
-        assert!(super_block.block_size() == BLOCK_SIZE);
+        assert_eq!(
+            super_block.block_size(),
+            BLOCK_SIZE,
+            "currently only support 4096-byte block size"
+        );
 
         let group_descriptors_segment = {
             let npages = ((super_block.block_groups_count() as usize)
                 * core::mem::size_of::<RawGroupDescriptor>())
             .div_ceil(BLOCK_SIZE);
-            let segment = VmAllocOptions::new(npages)
+            let segment = FrameAllocOptions::new(npages)
                 .uninit(true)
                 .alloc_contiguous()?;
             match block_device.read_blocks_sync(super_block.group_descriptors_bid(0), &segment)? {
@@ -55,7 +61,7 @@ impl Ext2 {
         // Load the block groups information
         let load_block_groups = |fs: Weak<Ext2>,
                                  block_device: &dyn BlockDevice,
-                                 group_descriptors_segment: &VmSegment|
+                                 group_descriptors_segment: &Segment|
          -> Result<Vec<BlockGroup>> {
             let block_groups_count = super_block.block_groups_count() as usize;
             let mut block_groups = Vec::with_capacity(block_groups_count);
@@ -291,7 +297,7 @@ impl Ext2 {
     }
 
     /// Reads contiguous blocks starting from the `bid` synchronously.
-    pub(super) fn read_blocks(&self, bid: Ext2Bid, segment: &VmSegment) -> Result<()> {
+    pub(super) fn read_blocks(&self, bid: Ext2Bid, segment: &Segment) -> Result<()> {
         let status = self
             .block_device
             .read_blocks_sync(Bid::new(bid as u64), segment)?;
@@ -301,8 +307,16 @@ impl Ext2 {
         }
     }
 
+    /// Reads contiguous blocks starting from the `bid` asynchronously.
+    pub(super) fn read_blocks_async(&self, bid: Ext2Bid, segment: &Segment) -> Result<BioWaiter> {
+        let waiter = self
+            .block_device
+            .read_blocks(Bid::new(bid as u64), segment)?;
+        Ok(waiter)
+    }
+
     /// Reads one block indicated by the `bid` synchronously.
-    pub(super) fn read_block(&self, bid: Ext2Bid, frame: &VmFrame) -> Result<()> {
+    pub(super) fn read_block(&self, bid: Ext2Bid, frame: &Frame) -> Result<()> {
         let status = self
             .block_device
             .read_block_sync(Bid::new(bid as u64), frame)?;
@@ -313,13 +327,13 @@ impl Ext2 {
     }
 
     /// Reads one block indicated by the `bid` asynchronously.
-    pub(super) fn read_block_async(&self, bid: Ext2Bid, frame: &VmFrame) -> Result<BioWaiter> {
+    pub(super) fn read_block_async(&self, bid: Ext2Bid, frame: &Frame) -> Result<BioWaiter> {
         let waiter = self.block_device.read_block(Bid::new(bid as u64), frame)?;
         Ok(waiter)
     }
 
     /// Writes contiguous blocks starting from the `bid` synchronously.
-    pub(super) fn write_blocks(&self, bid: Ext2Bid, segment: &VmSegment) -> Result<()> {
+    pub(super) fn write_blocks(&self, bid: Ext2Bid, segment: &Segment) -> Result<()> {
         let status = self
             .block_device
             .write_blocks_sync(Bid::new(bid as u64), segment)?;
@@ -329,8 +343,16 @@ impl Ext2 {
         }
     }
 
+    /// Writes contiguous blocks starting from the `bid` asynchronously.
+    pub(super) fn write_blocks_async(&self, bid: Ext2Bid, segment: &Segment) -> Result<BioWaiter> {
+        let waiter = self
+            .block_device
+            .write_blocks(Bid::new(bid as u64), segment)?;
+        Ok(waiter)
+    }
+
     /// Writes one block indicated by the `bid` synchronously.
-    pub(super) fn write_block(&self, bid: Ext2Bid, frame: &VmFrame) -> Result<()> {
+    pub(super) fn write_block(&self, bid: Ext2Bid, frame: &Frame) -> Result<()> {
         let status = self
             .block_device
             .write_block_sync(Bid::new(bid as u64), frame)?;
@@ -341,7 +363,7 @@ impl Ext2 {
     }
 
     /// Writes one block indicated by the `bid` asynchronously.
-    pub(super) fn write_block_async(&self, bid: Ext2Bid, frame: &VmFrame) -> Result<BioWaiter> {
+    pub(super) fn write_block_async(&self, bid: Ext2Bid, frame: &Frame) -> Result<BioWaiter> {
         let waiter = self.block_device.write_block(Bid::new(bid as u64), frame)?;
         Ok(waiter)
     }

@@ -9,7 +9,7 @@ use crate::{
         utils::{InodeMode, InodeType},
     },
     prelude::*,
-    syscall::{constants::MAX_FILENAME_LEN, stat::Mode},
+    syscall::{constants::MAX_FILENAME_LEN, stat::FileType},
     util::read_cstring_from_user,
 };
 
@@ -20,34 +20,41 @@ pub fn sys_mknodat(
     dev: usize,
 ) -> Result<SyscallReturn> {
     let path = read_cstring_from_user(path_addr, MAX_FILENAME_LEN)?;
+    let current = current!();
+    let inode_mode = {
+        let mask_mode = mode & !current.umask().read().get();
+        InodeMode::from_bits_truncate(mask_mode)
+    };
+    let file_type = FileType::from_mode(mode);
     debug!(
-        "dirfd = {}, path = {:?}, mode = {}, dev = {}",
-        dirfd, path, mode, dev
+        "dirfd = {}, path = {:?}, inode_mode = {:?}, file_type = {:?}, dev = {}",
+        dirfd, path, inode_mode, file_type, dev
     );
 
-    let current = current!();
     let (dir_dentry, name) = {
         let path = path.to_string_lossy();
         if path.is_empty() {
             return_errno_with_message!(Errno::ENOENT, "path is empty");
         }
         let fs_path = FsPath::new(dirfd, path.as_ref())?;
-        current.fs().read().lookup_dir_and_base_name(&fs_path)?
+        current
+            .fs()
+            .read()
+            .lookup_dir_and_new_basename(&fs_path, false)?
     };
 
-    let inode_mode = {
-        let mask_mode = mode & !current.umask().read().get();
-        InodeMode::from_bits_truncate(mask_mode)
-    };
-    let mknod_mode = Mode::from_bits_truncate(mode);
-    if mknod_mode.contains(Mode::S_IFREG) {
-        let _ = dir_dentry.new_fs_child(name.trim_end_matches('/'), InodeType::File, inode_mode)?;
-    } else if mknod_mode.contains(Mode::S_IFCHR) || mknod_mode.contains(Mode::S_IFBLK) {
-        let _ = dir_dentry.mknod(name.trim_end_matches('/'), inode_mode, get_device(dev)?)?;
-    } else if mknod_mode.contains(Mode::S_IFIFO) || mknod_mode.contains(Mode::S_IFSOCK) {
-        return_errno_with_message!(Errno::EINVAL, "invalid mode");
-    } else {
-        return_errno_with_message!(Errno::EINVAL, "invalid mode");
+    match file_type {
+        FileType::RegularFile => {
+            let _ = dir_dentry.new_fs_child(&name, InodeType::File, inode_mode)?;
+        }
+        FileType::CharacterDevice | FileType::BlockDevice => {
+            let device_inode = get_device(dev)?;
+            let _ = dir_dentry.mknod(&name, inode_mode, device_inode)?;
+        }
+        FileType::Fifo | FileType::Socket => {
+            return_errno_with_message!(Errno::EINVAL, "unsupported file types")
+        }
+        _ => return_errno_with_message!(Errno::EPERM, "unimplemented file types"),
     }
 
     Ok(SyscallReturn::Return(0))

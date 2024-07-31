@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use aster_frame::vm::Vaddr;
-
 use super::SyscallReturn;
 use crate::{
     fs::file_table::FileDesc,
@@ -24,7 +22,7 @@ pub fn sys_sendmsg(sockfd: FileDesc, user_msghdr_ptr: Vaddr, flags: i32) -> Resu
 
     let socket = get_socket_from_fd(sockfd)?;
 
-    let message_header = {
+    let (io_vecs, message_header) = {
         let addr = c_user_msghdr.read_socket_addr_from_user()?;
         let io_vecs = c_user_msghdr.copy_iovs_from_user()?;
 
@@ -36,10 +34,10 @@ pub fn sys_sendmsg(sockfd: FileDesc, user_msghdr_ptr: Vaddr, flags: i32) -> Resu
             None
         };
 
-        MessageHeader::new(addr, io_vecs, control_message)
+        (io_vecs, MessageHeader::new(addr, control_message))
     };
 
-    let total_bytes = socket.sendmsg(message_header, flags)?;
+    let total_bytes = socket.sendmsg(&io_vecs, message_header, flags)?;
 
     Ok(SyscallReturn::Return(total_bytes as _))
 }

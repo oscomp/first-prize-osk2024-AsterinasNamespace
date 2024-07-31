@@ -6,17 +6,18 @@ use core::{fmt::Debug, hint::spin_loop, mem::size_of};
 use aster_block::{
     bio::{BioEnqueueError, BioStatus, BioType, SubmittedBio},
     request_queue::{BioRequest, BioRequestSingleQueue},
-};
-use aster_frame::{
-    io_mem::IoMem,
-    sync::SpinLock,
-    trap::TrapFrame,
-    vm::{DmaDirection, DmaStream, DmaStreamSlice, VmAllocOptions, VmIo},
+    BlockDeviceMeta,
 };
 use aster_util::safe_ptr::SafePtr;
 use id_alloc::IdAlloc;
 use log::info;
-use pod::Pod;
+use ostd::{
+    io_mem::IoMem,
+    mm::{DmaDirection, DmaStream, DmaStreamSlice, FrameAllocOptions, VmIo},
+    sync::SpinLock,
+    trap::TrapFrame,
+    Pod,
+};
 
 use super::{BlockFeatures, VirtioBlockConfig};
 use crate::{
@@ -43,7 +44,11 @@ impl BlockDevice {
 
         let block_device = Arc::new(Self {
             device,
-            queue: BioRequestSingleQueue::new(),
+            // Each bio request includes an additional 1 request and 1 response descriptor,
+            // therefore this upper bound is set to (QUEUE_SIZE - 2).
+            queue: BioRequestSingleQueue::with_max_nr_segments_per_bio(
+                (DeviceInner::QUEUE_SIZE - 2) as usize,
+            ),
         });
 
         aster_block::register_device(device_id, block_device);
@@ -74,6 +79,14 @@ impl aster_block::BlockDevice for BlockDevice {
     fn enqueue(&self, bio: SubmittedBio) -> Result<(), BioEnqueueError> {
         self.queue.enqueue(bio)
     }
+
+    fn metadata(&self) -> BlockDeviceMeta {
+        let device_config = self.device.config.read().unwrap();
+        BlockDeviceMeta {
+            max_nr_segments_per_bio: self.queue.max_nr_segments_per_bio(),
+            nr_sectors: device_config.capacity_sectors(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -93,6 +106,11 @@ impl DeviceInner {
     /// Creates and inits the device.
     pub fn init(mut transport: Box<dyn VirtioTransport>) -> Result<Arc<Self>, VirtioDeviceError> {
         let config = VirtioBlockConfig::new(transport.as_mut());
+        assert_eq!(
+            config.read().unwrap().block_size(),
+            VirtioBlockConfig::sector_size(),
+            "currently not support customized device logical block size"
+        );
         let num_queues = transport.num_queues();
         if num_queues != 1 {
             return Err(VirtioDeviceError::QueuesAmountDoNotMatch(num_queues, 1));
@@ -100,12 +118,12 @@ impl DeviceInner {
         let queue = VirtQueue::new(0, Self::QUEUE_SIZE, transport.as_mut())
             .expect("create virtqueue failed");
         let block_requests = {
-            let vm_segment = VmAllocOptions::new(1).alloc_contiguous().unwrap();
+            let vm_segment = FrameAllocOptions::new(1).alloc_contiguous().unwrap();
             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()
         };
         assert!(Self::QUEUE_SIZE as usize * REQ_SIZE <= block_requests.nbytes());
         let block_responses = {
-            let vm_segment = VmAllocOptions::new(1).alloc_contiguous().unwrap();
+            let vm_segment = FrameAllocOptions::new(1).alloc_contiguous().unwrap();
             DmaStream::map(vm_segment, DmaDirection::Bidirectional, false).unwrap()
         };
         assert!(Self::QUEUE_SIZE as usize * RESP_SIZE <= block_responses.nbytes());
@@ -216,7 +234,7 @@ impl DeviceInner {
         };
         const MAX_ID_LENGTH: usize = 20;
         let device_id_stream = {
-            let segment = VmAllocOptions::new(1)
+            let segment = FrameAllocOptions::new(1)
                 .uninit(true)
                 .alloc_contiguous()
                 .unwrap();

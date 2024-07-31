@@ -27,9 +27,8 @@
 //
 
 pub mod device;
-use aster_frame::io_mem::IoMem;
 use aster_util::safe_ptr::SafePtr;
-use pod::Pod;
+use ostd::{io_mem::IoMem, Pod};
 
 use crate::transport::VirtioTransport;
 

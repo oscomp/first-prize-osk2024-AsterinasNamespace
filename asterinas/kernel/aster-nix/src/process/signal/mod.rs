@@ -16,11 +16,11 @@ pub mod signals;
 use core::{mem, sync::atomic::Ordering};
 
 use align_ext::AlignExt;
-use aster_frame::{cpu::UserContext, task::Task, user::UserContextApi};
 use c_types::{siginfo_t, ucontext_t};
 pub use events::{SigEvents, SigEventsFilter};
+use ostd::{cpu::UserContext, user::UserContextApi};
 pub use pauser::Pauser;
-pub use poll::{Pollee, Poller};
+pub use poll::{Pollable, Pollee, Poller};
 use sig_action::{SigAction, SigActionFlags, SigDefaultAction};
 use sig_mask::SigMask;
 use sig_num::SigNum;
@@ -90,9 +90,8 @@ pub fn handle_pending_signal(
                         current.executable_path(),
                         sig_num.sig_name()
                     );
-                    do_exit_group(TermStatus::Killed(sig_num));
                     // We should exit current here, since we cannot restore a valid status from trap now.
-                    Task::current().exit();
+                    do_exit_group(TermStatus::Killed(sig_num));
                 }
                 SigDefaultAction::Ign => {}
                 SigDefaultAction::Stop => {
@@ -167,7 +166,11 @@ pub fn handle_user_signal(
         uc_sigmask: mask.as_u64(),
         ..Default::default()
     };
-    ucontext.uc_mcontext.inner.gp_regs = *context.general_regs();
+    ucontext
+        .uc_mcontext
+        .inner
+        .gp_regs
+        .copy_from_raw(context.general_regs());
     let mut sig_context = posix_thread.sig_context().lock();
     if let Some(sig_context_addr) = *sig_context {
         ucontext.uc_link = sig_context_addr;
@@ -196,7 +199,7 @@ pub fn handle_user_signal(
         ];
         stack_pointer -= TRAMPOLINE.len() as u64;
         let trampoline_rip = stack_pointer;
-        write_bytes_to_user(stack_pointer as Vaddr, TRAMPOLINE)?;
+        write_bytes_to_user(stack_pointer as Vaddr, &mut VmReader::from(TRAMPOLINE))?;
         stack_pointer = write_u64_to_user_stack(stack_pointer, trampoline_rip)?;
     }
 

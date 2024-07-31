@@ -23,7 +23,7 @@ use crate::{
                 Error as SocketError, Linger, RecvBuf, ReuseAddr, ReusePort, SendBuf, SocketOption,
             },
             util::{
-                copy_packet_from_user, copy_packet_to_user, create_packet_buffer,
+                copy_message_from_user, copy_message_to_user, create_message_buffer,
                 options::{SocketOptionSet, MIN_RECVBUF, MIN_SENDBUF},
                 send_recv_flags::SendRecvFlags,
                 shutdown_cmd::SockShutdownCmd,
@@ -34,7 +34,7 @@ use crate::{
         },
     },
     prelude::*,
-    process::signal::{Pollee, Poller},
+    process::signal::{Pollable, Pollee, Poller},
     util::IoVec,
 };
 
@@ -64,20 +64,6 @@ enum State {
     Connected(ConnectedStream),
     // Final State 2
     Listen(ListenStream),
-}
-
-impl State {
-    fn connected(&self) -> Result<&ConnectedStream> {
-        match self {
-            State::Connected(connected_stream) => Ok(connected_stream),
-            State::Init(_) | State::Listen(_) => {
-                return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected")
-            }
-            State::Connecting(_) => {
-                return_errno_with_message!(Errno::EAGAIN, "the socket is connecting")
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,12 +250,20 @@ impl StreamSocket {
         accepted
     }
 
-    fn try_recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
+    fn try_recv(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
         let state = self.state.read();
 
-        let connected_stream = state.connected()?;
+        let connected_stream = match state.as_ref() {
+            State::Connected(connected_stream) => connected_stream,
+            State::Init(_) | State::Listen(_) => {
+                return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected")
+            }
+            State::Connecting(_) => {
+                return_errno_with_message!(Errno::EAGAIN, "the socket is connecting")
+            }
+        };
 
-        let received = connected_stream.try_recvfrom(buf, flags).map(|recv_bytes| {
+        let received = connected_stream.try_recv(buf, flags).map(|recv_bytes| {
             connected_stream.update_io_events(&self.pollee);
 
             let remote_endpoint = connected_stream.remote_endpoint();
@@ -282,7 +276,15 @@ impl StreamSocket {
         received
     }
 
-    fn try_sendto(&self, buf: &[u8], flags: SendRecvFlags) -> Result<usize> {
+    fn recv(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
+        if self.is_nonblocking() {
+            self.try_recv(buf, flags)
+        } else {
+            self.wait_events(IoEvents::IN, || self.try_recv(buf, flags))
+        }
+    }
+
+    fn try_send(&self, buf: &[u8], flags: SendRecvFlags) -> Result<usize> {
         let state = self.state.read();
 
         let connected_stream = match state.as_ref() {
@@ -298,7 +300,7 @@ impl StreamSocket {
             }
         };
 
-        let sent_bytes = connected_stream.try_sendto(buf, flags).map(|sent_bytes| {
+        let sent_bytes = connected_stream.try_send(buf, flags).map(|sent_bytes| {
             connected_stream.update_io_events(&self.pollee);
             sent_bytes
         });
@@ -309,25 +311,11 @@ impl StreamSocket {
         sent_bytes
     }
 
-    // TODO: Support timeout
-    fn wait_events<F, R>(&self, mask: IoEvents, mut cond: F) -> Result<R>
-    where
-        F: FnMut() -> Result<R>,
-    {
-        let poller = Poller::new();
-
-        loop {
-            match cond() {
-                Err(err) if err.error() == Errno::EAGAIN => (),
-                result => return result,
-            };
-
-            let events = self.poll(mask, Some(&poller));
-            if !events.is_empty() {
-                continue;
-            }
-
-            poller.wait()?;
+    fn send(&self, buf: &[u8], flags: SendRecvFlags) -> Result<usize> {
+        if self.is_nonblocking() {
+            self.try_send(buf, flags)
+        } else {
+            self.wait_events(IoEvents::OUT, || self.try_send(buf, flags))
         }
     }
 
@@ -349,25 +337,27 @@ impl StreamSocket {
     }
 }
 
+impl Pollable for StreamSocket {
+    fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {
+        self.pollee.poll(mask, poller)
+    }
+}
+
 impl FileLike for StreamSocket {
     fn read(&self, buf: &mut [u8]) -> Result<usize> {
-        // FIXME: set correct flags
+        // TODO: Set correct flags
         let flags = SendRecvFlags::empty();
-        let (recv_len, _) = self.recvfrom(buf, flags)?;
-        Ok(recv_len)
+        self.recv(buf, flags).map(|(len, _)| len)
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize> {
-        // FIXME: set correct flags
+        // TODO: Set correct flags
         let flags = SendRecvFlags::empty();
-        self.sendto(buf, None, flags)
-    }
-
-    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {
-        self.pollee.poll(mask, poller)
+        self.send(buf, flags)
     }
 
     fn status_flags(&self) -> StatusFlags {
+        // TODO: when we fully support O_ASYNC, return the flag
         if self.is_nonblocking() {
             StatusFlags::O_NONBLOCK
         } else {
@@ -517,33 +507,53 @@ impl Socket for StreamSocket {
         Ok(remote_endpoint.into())
     }
 
-    fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
-        debug_assert!(flags.is_all_supported());
-
-        if self.is_nonblocking() {
-            self.try_recvfrom(buf, flags)
-        } else {
-            self.wait_events(IoEvents::IN, || self.try_recvfrom(buf, flags))
-        }
-    }
-
-    fn sendto(
+    fn sendmsg(
         &self,
-        buf: &[u8],
-        remote: Option<SocketAddr>,
+        io_vecs: &[IoVec],
+        message_header: MessageHeader,
         flags: SendRecvFlags,
     ) -> Result<usize> {
+        // TODO: Deal with flags
         debug_assert!(flags.is_all_supported());
+
+        let MessageHeader {
+            control_message, ..
+        } = message_header;
 
         // According to the Linux man pages, `EISCONN` _may_ be returned when the destination
         // address is specified for a connection-mode socket. In practice, the destination address
         // is simply ignored. We follow the same behavior as the Linux implementation to ignore it.
 
-        if self.is_nonblocking() {
-            self.try_sendto(buf, flags)
-        } else {
-            self.wait_events(IoEvents::OUT, || self.try_sendto(buf, flags))
+        if control_message.is_some() {
+            // TODO: Support sending control message
+            warn!("sending control message is not supported");
         }
+
+        let buf = copy_message_from_user(io_vecs);
+
+        self.send(&buf, flags)
+    }
+
+    fn recvmsg(&self, io_vecs: &[IoVec], flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {
+        // TODO: Deal with flags
+        debug_assert!(flags.is_all_supported());
+
+        let mut buf = create_message_buffer(io_vecs);
+
+        let (received_bytes, _) = self.recv(&mut buf, flags)?;
+
+        let copied_bytes = {
+            let message = &buf[..received_bytes];
+            copy_message_to_user(io_vecs, message)
+        };
+
+        // TODO: Receive control message
+
+        // According to <https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp.c#L2645>,
+        // peer address is ignored for connected socket.
+        let message_header = MessageHeader::new(None, None);
+
+        Ok((copied_bytes, message_header))
     }
 
     fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {
@@ -679,49 +689,10 @@ impl Socket for StreamSocket {
 
         Ok(())
     }
-
-    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {
-        let MessageHeader {
-            addr,
-            io_vecs,
-            control_message,
-        } = msg_hdr;
-
-        if control_message.is_some() {
-            // TODO: support sending control message
-            warn!("sending control message is not supported");
-        }
-
-        let packet = copy_packet_from_user(&io_vecs);
-        let sent_bytes = self.sendto(&packet, addr, flags)?;
-        Ok(sent_bytes)
-    }
-
-    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {
-        // FIXME: We may be able to avoid creating this temporary buffer
-        // if we send small buffers corresponding to a single `IoVec`.
-        // However, if we were to do so,
-        // we would not be able to reuse the current code.
-        let mut packet_buffer = create_packet_buffer(&dst);
-
-        let (recv_bytes, _) = self.recvfrom(&mut packet_buffer, flags)?;
-        let copied_bytes = {
-            let packet = &packet_buffer[..recv_bytes];
-            copy_packet_to_user(&dst, packet)
-        };
-
-        // TODO: support receiving control message
-
-        // According to <https://elixir.bootlin.com/linux/v6.0.9/source/net/ipv4/tcp.c#L2645>,
-        // peer address is ignored for connected socket, so we set peer addr as `None`.
-        let msg_hdr = MessageHeader::new(None, dst, None);
-
-        Ok((recv_bytes, msg_hdr))
-    }
 }
 
 impl Observer<()> for StreamSocket {
-    fn on_events(&self, events: &()) {
+    fn on_events(&self, _events: &()) {
         let conn_ready = self.update_io_events();
 
         if conn_ready {

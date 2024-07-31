@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use core::sync::atomic::AtomicBool;
+
+use atomic::Ordering;
+
 use super::{
     connected::Connected,
     endpoint::Endpoint,
@@ -17,75 +21,119 @@ use crate::{
     net::socket::{
         unix::{addr::UnixSocketAddrBound, UnixSocketAddr},
         util::{
-            copy_packet_from_user, copy_packet_to_user, create_packet_buffer,
+            copy_message_from_user, copy_message_to_user, create_message_buffer,
             send_recv_flags::SendRecvFlags, socket_addr::SocketAddr, MessageHeader,
         },
         SockShutdownCmd, Socket,
     },
     prelude::*,
-    process::signal::Poller,
+    process::signal::{Pollable, Poller},
     util::IoVec,
 };
 
-pub struct UnixStreamSocket(RwMutex<State>);
+pub struct UnixStreamSocket {
+    state: RwLock<State>,
+    is_nonblocking: AtomicBool,
+}
 
 impl UnixStreamSocket {
-    pub(super) fn new_init(init: Init) -> Self {
-        Self(RwMutex::new(State::Init(Arc::new(init))))
+    pub(super) fn new_init(init: Init, is_nonblocking: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: RwLock::new(State::Init(init)),
+            is_nonblocking: AtomicBool::new(is_nonblocking),
+        })
     }
 
-    pub(super) fn new_listen(listen: Listener) -> Self {
-        Self(RwMutex::new(State::Listen(Arc::new(listen))))
-    }
-
-    pub(super) fn new_connected(connected: Connected) -> Self {
-        Self(RwMutex::new(State::Connected(Arc::new(connected))))
+    pub(super) fn new_connected(connected: Connected, is_nonblocking: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: RwLock::new(State::Connected(connected)),
+            is_nonblocking: AtomicBool::new(is_nonblocking),
+        })
     }
 }
 
 enum State {
-    Init(Arc<Init>),
-    Listen(Arc<Listener>),
-    Connected(Arc<Connected>),
+    Init(Init),
+    Listen(Listener),
+    Connected(Connected),
 }
 
 impl UnixStreamSocket {
-    pub fn new(nonblocking: bool) -> Self {
-        let init = Init::new(nonblocking);
-        Self::new_init(init)
+    pub fn new(is_nonblocking: bool) -> Arc<Self> {
+        Self::new_init(Init::new(), is_nonblocking)
     }
 
-    pub fn new_pair(nonblocking: bool) -> Result<(Arc<Self>, Arc<Self>)> {
-        let (end_a, end_b) = Endpoint::new_pair(nonblocking)?;
-        let connected_a = {
-            let connected = Connected::new(end_a);
-            Self::new_connected(connected)
-        };
-        let connected_b = {
-            let connected = Connected::new(end_b);
-            Self::new_connected(connected)
-        };
-        Ok((Arc::new(connected_a), Arc::new(connected_b)))
+    pub fn new_pair(is_nonblocking: bool) -> (Arc<Self>, Arc<Self>) {
+        let (end_a, end_b) = Endpoint::new_pair(None, None);
+        (
+            Self::new_connected(Connected::new(end_a), is_nonblocking),
+            Self::new_connected(Connected::new(end_b), is_nonblocking),
+        )
     }
 
     fn bound_addr(&self) -> Option<UnixSocketAddrBound> {
-        let status = self.0.read();
-        match &*status {
+        let state = self.state.read();
+        match &*state {
             State::Init(init) => init.addr(),
             State::Listen(listen) => Some(listen.addr().clone()),
-            State::Connected(connected) => connected.addr(),
+            State::Connected(connected) => connected.addr().cloned(),
         }
     }
 
-    fn mask_flags(status_flags: &StatusFlags) -> StatusFlags {
-        const SUPPORTED_FLAGS: StatusFlags = StatusFlags::O_NONBLOCK;
-        const UNSUPPORTED_FLAGS: StatusFlags = SUPPORTED_FLAGS.complement();
-
-        if status_flags.intersects(UNSUPPORTED_FLAGS) {
-            warn!("ignore unsupported flags");
+    fn send(&self, buf: &[u8], flags: SendRecvFlags) -> Result<usize> {
+        if self.is_nonblocking() {
+            self.try_send(buf, flags)
+        } else {
+            self.wait_events(IoEvents::OUT, || self.try_send(buf, flags))
         }
+    }
 
-        status_flags.intersection(SUPPORTED_FLAGS)
+    fn try_send(&self, buf: &[u8], _flags: SendRecvFlags) -> Result<usize> {
+        match &*self.state.read() {
+            State::Connected(connected) => connected.try_write(buf),
+            _ => return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected"),
+        }
+    }
+
+    fn recv(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<usize> {
+        if self.is_nonblocking() {
+            self.try_recv(buf, flags)
+        } else {
+            self.wait_events(IoEvents::IN, || self.try_recv(buf, flags))
+        }
+    }
+
+    fn try_recv(&self, buf: &mut [u8], _flags: SendRecvFlags) -> Result<usize> {
+        match &*self.state.read() {
+            State::Connected(connected) => connected.try_read(buf),
+            _ => return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected"),
+        }
+    }
+
+    fn try_accept(&self) -> Result<(Arc<dyn FileLike>, SocketAddr)> {
+        match &*self.state.read() {
+            State::Listen(listen) => listen.try_accept() as _,
+            _ => return_errno_with_message!(Errno::EINVAL, "the socket is not listening"),
+        }
+    }
+
+    fn is_nonblocking(&self) -> bool {
+        self.is_nonblocking.load(Ordering::Relaxed)
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) {
+        self.is_nonblocking.store(nonblocking, Ordering::Relaxed);
+    }
+}
+
+impl Pollable for UnixStreamSocket {
+    fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {
+        let inner = self.state.read();
+        match &*inner {
+            State::Init(init) => init.poll(mask, poller),
+            State::Listen(listen) => listen.poll(mask, poller),
+            State::Connected(connected) => connected.poll(mask, poller),
+        }
     }
 }
 
@@ -95,32 +143,19 @@ impl FileLike for UnixStreamSocket {
     }
 
     fn read(&self, buf: &mut [u8]) -> Result<usize> {
-        self.recvfrom(buf, SendRecvFlags::empty())
-            .map(|(read_size, _)| read_size)
+        // TODO: Set correct flags
+        let flags = SendRecvFlags::empty();
+        self.recv(buf, flags)
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize> {
-        self.sendto(buf, None, SendRecvFlags::empty())
-    }
-
-    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {
-        let inner = self.0.read();
-        match &*inner {
-            State::Init(init) => init.poll(mask, poller),
-            State::Listen(listen) => listen.poll(mask, poller),
-            State::Connected(connected) => connected.poll(mask, poller),
-        }
+        // TODO: Set correct flags
+        let flags = SendRecvFlags::empty();
+        self.send(buf, flags)
     }
 
     fn status_flags(&self) -> StatusFlags {
-        let inner = self.0.read();
-        let is_nonblocking = match &*inner {
-            State::Init(init) => init.is_nonblocking(),
-            State::Listen(listen) => listen.is_nonblocking(),
-            State::Connected(connected) => connected.is_nonblocking(),
-        };
-
-        if is_nonblocking {
+        if self.is_nonblocking() {
             StatusFlags::O_NONBLOCK
         } else {
             StatusFlags::empty()
@@ -128,17 +163,7 @@ impl FileLike for UnixStreamSocket {
     }
 
     fn set_status_flags(&self, new_flags: StatusFlags) -> Result<()> {
-        let is_nonblocking = {
-            let supported_flags = Self::mask_flags(&new_flags);
-            supported_flags.contains(StatusFlags::O_NONBLOCK)
-        };
-
-        let mut inner = self.0.write();
-        match &mut *inner {
-            State::Init(init) => init.set_nonblocking(is_nonblocking),
-            State::Listen(listen) => listen.set_nonblocking(is_nonblocking),
-            State::Connected(connected) => connected.set_nonblocking(is_nonblocking),
-        }
+        self.set_nonblocking(new_flags.contains(StatusFlags::O_NONBLOCK));
         Ok(())
     }
 }
@@ -147,16 +172,14 @@ impl Socket for UnixStreamSocket {
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let addr = UnixSocketAddr::try_from(socket_addr)?;
 
-        let init = match &*self.0.read() {
-            State::Init(init) => init.clone(),
+        match &*self.state.read() {
+            State::Init(init) => init.bind(&addr),
             _ => return_errno_with_message!(
                 Errno::EINVAL,
                 "cannot bind a listening or connected socket"
             ),
             // FIXME: Maybe binding a connected socket should also be allowed?
-        };
-
-        init.bind(&addr)
+        }
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
@@ -173,23 +196,27 @@ impl Socket for UnixStreamSocket {
             }
         };
 
-        let init = match &*self.0.read() {
-            State::Init(init) => init.clone(),
+        let connected = match &*self.state.read() {
+            State::Init(init) => init.connect(&remote_addr)?,
             State::Listen(_) => return_errno_with_message!(Errno::EINVAL, "the socket is listened"),
             State::Connected(_) => {
                 return_errno_with_message!(Errno::EISCONN, "the socket is connected")
             }
         };
 
-        let connected = init.connect(&remote_addr)?;
-
-        *self.0.write() = State::Connected(Arc::new(connected));
+        *self.state.write() = State::Connected(connected);
         Ok(())
     }
 
     fn listen(&self, backlog: usize) -> Result<()> {
-        let init = match &*self.0.read() {
-            State::Init(init) => init.clone(),
+        let addr = match &*self.state.read() {
+            State::Init(init) => init
+                .addr()
+                .ok_or(Error::with_message(
+                    Errno::EINVAL,
+                    "the socket is not bound",
+                ))?
+                .clone(),
             State::Listen(_) => {
                 return_errno_with_message!(Errno::EINVAL, "the socket is already listening")
             }
@@ -198,39 +225,31 @@ impl Socket for UnixStreamSocket {
             }
         };
 
-        let addr = init.addr().ok_or(Error::with_message(
-            Errno::EINVAL,
-            "the socket is not bound",
-        ))?;
-
-        let listener = Listener::new(addr.clone(), backlog, init.is_nonblocking())?;
-        *self.0.write() = State::Listen(Arc::new(listener));
+        let listener = Listener::new(addr, backlog)?;
+        *self.state.write() = State::Listen(listener);
         Ok(())
     }
 
     fn accept(&self) -> Result<(Arc<dyn FileLike>, SocketAddr)> {
-        let listen = match &*self.0.read() {
-            State::Listen(listen) => listen.clone(),
-            _ => return_errno_with_message!(Errno::EINVAL, "the socket is not listening"),
-        };
-
-        listen.accept()
+        if self.is_nonblocking() {
+            self.try_accept()
+        } else {
+            self.wait_events(IoEvents::IN, || self.try_accept())
+        }
     }
 
     fn shutdown(&self, cmd: SockShutdownCmd) -> Result<()> {
-        let connected = match &*self.0.read() {
-            State::Connected(connected) => connected.clone(),
+        match &*self.state.read() {
+            State::Connected(connected) => connected.shutdown(cmd),
             _ => return_errno_with_message!(Errno::ENOTCONN, "the socked is not connected"),
-        };
-
-        connected.shutdown(cmd)
+        }
     }
 
     fn addr(&self) -> Result<SocketAddr> {
-        let addr = match &*self.0.read() {
+        let addr = match &*self.state.read() {
             State::Init(init) => init.addr(),
             State::Listen(listen) => Some(listen.addr().clone()),
-            State::Connected(connected) => connected.addr(),
+            State::Connected(connected) => connected.addr().cloned(),
         };
 
         addr.map(Into::<SocketAddr>::into)
@@ -241,72 +260,57 @@ impl Socket for UnixStreamSocket {
     }
 
     fn peer_addr(&self) -> Result<SocketAddr> {
-        let connected = match &*self.0.read() {
-            State::Connected(connected) => connected.clone(),
+        let peer_addr = match &*self.state.read() {
+            State::Connected(connected) => connected.peer_addr().cloned(),
             _ => return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected"),
         };
 
-        match connected.peer_addr() {
+        match peer_addr {
             None => Ok(SocketAddr::Unix(UnixSocketAddr::Path(String::new()))),
-            Some(peer_addr) => Ok(SocketAddr::from(peer_addr.clone())),
+            Some(peer_addr) => Ok(SocketAddr::from(peer_addr)),
         }
     }
 
-    fn recvfrom(&self, buf: &mut [u8], flags: SendRecvFlags) -> Result<(usize, SocketAddr)> {
-        let connected = match &*self.0.read() {
-            State::Connected(connected) => connected.clone(),
-            _ => return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected"),
-        };
-
-        let peer_addr = self.peer_addr()?;
-        let read_size = connected.read(buf)?;
-        Ok((read_size, peer_addr))
-    }
-
-    fn sendto(
+    fn sendmsg(
         &self,
-        buf: &[u8],
-        remote: Option<SocketAddr>,
+        io_vecs: &[IoVec],
+        message_header: MessageHeader,
         flags: SendRecvFlags,
     ) -> Result<usize> {
-        debug_assert!(remote.is_none());
-        // TODO: deal with flags
-        let connected = match &*self.0.read() {
-            State::Connected(connected) => connected.clone(),
-            _ => return_errno_with_message!(Errno::ENOTCONN, "the socket is not connected"),
-        };
-
-        connected.write(buf)
-    }
-
-    fn sendmsg(&self, msg_hdr: MessageHeader, flags: SendRecvFlags) -> Result<usize> {
-        let MessageHeader {
-            addr,
-            io_vecs,
-            control_message,
-        } = msg_hdr;
-
-        let packet = copy_packet_from_user(&io_vecs);
-        let sent_len = self.sendto(&packet, addr, flags)?;
-
-        Ok(sent_len)
-    }
-
-    fn recvmsg(&self, dst: Box<[IoVec]>, flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {
+        // TODO: Deal with flags
         debug_assert!(flags.is_all_supported());
 
-        let mut packet_buffer = create_packet_buffer(&dst);
-        let (recv_len, _) = self.recvfrom(&mut packet_buffer, flags)?;
+        let MessageHeader {
+            control_message, ..
+        } = message_header;
 
-        let copied_len = {
-            let packet = &packet_buffer[..recv_len];
-            copy_packet_to_user(&dst, packet)
+        if control_message.is_some() {
+            // TODO: Support sending control message
+            warn!("sending control message is not supported");
+        }
+
+        let buf = copy_message_from_user(io_vecs);
+
+        self.send(&buf, flags)
+    }
+
+    fn recvmsg(&self, io_vecs: &[IoVec], flags: SendRecvFlags) -> Result<(usize, MessageHeader)> {
+        // TODO: Deal with flags
+        debug_assert!(flags.is_all_supported());
+
+        let mut buf = create_message_buffer(io_vecs);
+        let received_bytes = self.recv(&mut buf, flags)?;
+
+        let copied_bytes = {
+            let message = &buf[..received_bytes];
+            copy_message_to_user(io_vecs, message)
         };
 
-        // TODO: receive control message
-        let msg_hdr = MessageHeader::new(None, dst, None);
+        // TODO: Receive control message
 
-        Ok((copied_len, msg_hdr))
+        let message_header = MessageHeader::new(None, None);
+
+        Ok((copied_bytes, message_header))
     }
 }
 
@@ -316,7 +320,7 @@ impl Drop for UnixStreamSocket {
             return;
         };
 
-        if let State::Listen(_) = &*self.0.read() {
+        if let State::Listen(_) = &*self.state.read() {
             unregister_backlog(&bound_addr);
         }
     }

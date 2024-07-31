@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use aster_frame::cpu::num_cpus;
+use ostd::{cpu::num_cpus, sync::WaitQueue};
+use spin::Once;
 
-use crate::{
-    prelude::*,
-    thread::{Thread, Tid},
-    util::read_val_from_user,
-};
+use crate::{prelude::*, thread::Tid, util::read_val_from_user};
 
 type FutexBitSet = u32;
 type FutexBucketRef = Arc<Mutex<FutexBucket>>;
@@ -34,7 +33,7 @@ pub fn futex_wait_bitset(
         futex_addr, futex_val, timeout, bitset
     );
     let futex_key = FutexKey::new(futex_addr);
-    let (_, futex_bucket_ref) = FUTEX_BUCKETS.get_bucket(futex_key);
+    let (_, futex_bucket_ref) = get_futex_bucket(futex_key);
 
     // lock futex bucket ref here to avoid data race
     let mut futex_bucket = futex_bucket_ref.lock();
@@ -48,7 +47,7 @@ pub fn futex_wait_bitset(
     // drop lock
     drop(futex_bucket);
     // Wait on the futex item
-    futex_item.wait();
+    futex_item.wait(timeout.clone());
 
     Ok(())
 }
@@ -70,14 +69,11 @@ pub fn futex_wake_bitset(
     );
 
     let futex_key = FutexKey::new(futex_addr);
-    let (_, futex_bucket_ref) = FUTEX_BUCKETS.get_bucket(futex_key);
+    let (_, futex_bucket_ref) = get_futex_bucket(futex_key);
     let mut futex_bucket = futex_bucket_ref.lock();
     let res = futex_bucket.dequeue_and_wake_items(futex_key, max_count, bitset);
-    // debug!("futex wake bitset succeeds, res = {}", res);
     drop(futex_bucket);
-    // for _ in 0..res {
-    //     Thread::yield_now();
-    // }
+
     Ok(res)
 }
 
@@ -94,8 +90,8 @@ pub fn futex_requeue(
 
     let futex_key = FutexKey::new(futex_addr);
     let futex_new_key = FutexKey::new(futex_new_addr);
-    let (bucket_idx, futex_bucket_ref) = FUTEX_BUCKETS.get_bucket(futex_key);
-    let (new_bucket_idx, futex_new_bucket_ref) = FUTEX_BUCKETS.get_bucket(futex_new_key);
+    let (bucket_idx, futex_bucket_ref) = get_futex_bucket(futex_key);
+    let (new_bucket_idx, futex_new_bucket_ref) = get_futex_bucket(futex_new_key);
 
     let nwakes = {
         if bucket_idx == new_bucket_idx {
@@ -133,11 +129,23 @@ pub fn futex_requeue(
     Ok(nwakes)
 }
 
-lazy_static! {
-    // Use the same count as linux kernel to keep the same performance
-    static ref BUCKET_COUNT: usize = ((1<<8)* num_cpus()).next_power_of_two() as _;
-    static ref BUCKET_MASK: usize = *BUCKET_COUNT - 1;
-    static ref FUTEX_BUCKETS: FutexBucketVec = FutexBucketVec::new(*BUCKET_COUNT);
+static FUTEX_BUCKETS: Once<FutexBucketVec> = Once::new();
+
+/// Get the futex hash bucket count.
+///
+/// This number is calculated the same way as Linux's:
+/// <https://github.com/torvalds/linux/blob/master/kernel/futex/core.c>
+fn get_bucket_count() -> usize {
+    ((1 << 8) * num_cpus()).next_power_of_two() as usize
+}
+
+fn get_futex_bucket(key: FutexKey) -> (usize, FutexBucketRef) {
+    FUTEX_BUCKETS.get().unwrap().get_bucket(key)
+}
+
+/// Initialize the futex system.
+pub fn init() {
+    FUTEX_BUCKETS.call_once(|| FutexBucketVec::new(get_bucket_count()));
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +174,7 @@ impl FutexBucketVec {
     }
 
     pub fn get_bucket(&self, key: FutexKey) -> (usize, FutexBucketRef) {
-        let index = *BUCKET_MASK & {
+        let index = (self.vec.len() - 1) & {
             // The addr is the multiples of 4, so we ignore the last 2 bits
             let addr = key.addr() >> 2;
             // simple hash
@@ -223,8 +231,6 @@ impl FutexBucket {
                 false
             }
         });
-
-        // debug!("items to wake len: {}", items_to_wake.len());
 
         FutexItem::batch_wake(&items_to_wake);
         count
@@ -283,14 +289,11 @@ impl FutexItem {
     }
 
     pub fn wake(&self) {
-        // debug!("wake futex item, key = {:?}", self.key);
         self.waiter.wake();
     }
 
-    pub fn wait(&self) {
-        // debug!("wait on futex item, key = {:?}", self.key);
-        self.waiter.wait();
-        // debug!("wait finished, key = {:?}", self.key);
+    pub fn wait(&self, timeout: Option<FutexTimeout>) {
+        self.waiter.wait(timeout);
     }
 
     pub fn waiter(&self) -> &FutexWaiterRef {
@@ -388,10 +391,19 @@ pub fn futex_op_and_flags_from_u32(bits: u32) -> Result<(FutexOp, FutexFlags)> {
 
 type FutexWaiterRef = Arc<FutexWaiter>;
 
-#[derive(Debug)]
 struct FutexWaiter {
     is_woken: AtomicBool,
+    wait_queue: WaitQueue,
     tid: Tid,
+}
+
+impl Debug for FutexWaiter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FutexWaiter")
+            .field("is_woken", &self.is_woken)
+            .field("tid", &self.tid)
+            .finish()
+    }
 }
 
 impl PartialEq for FutexWaiter {
@@ -405,26 +417,36 @@ impl FutexWaiter {
         Self {
             is_woken: AtomicBool::new(false),
             tid: current_thread!().tid(),
+            wait_queue: WaitQueue::new(),
         }
     }
 
-    pub fn wait(&self) {
+    pub fn wait(&self, timeout: Option<FutexTimeout>) {
         let current_thread = current_thread!();
         if current_thread.tid() != self.tid {
             return;
         }
+
         self.is_woken.store(false, Ordering::SeqCst);
-        while !self.is_woken() {
-            // debug!("futex is wait for waken, tid = {}", self.tid);
-            Thread::yield_now();
+        let wake_cond = || {
+            if self.is_woken() {
+                Some(())
+            } else {
+                None
+            }
+        };
+
+        if let Some(_timeout) = timeout {
+            todo!()
+        } else {
+            self.wait_queue.wait_until(wake_cond);
         }
-        // debug!("futex is waken, tid = {}", self.tid);
     }
 
     pub fn wake(&self) {
         if !self.is_woken() {
-            // debug!("wake up futex, tid = {}", self.tid);
             self.is_woken.store(true, Ordering::SeqCst);
+            self.wait_queue.wake_all();
         }
     }
 

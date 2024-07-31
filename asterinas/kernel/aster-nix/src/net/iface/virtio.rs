@@ -3,13 +3,13 @@
 use aster_network::AnyNetworkDevice;
 use aster_virtio::device::network::DEVICE_NAME;
 use smoltcp::{
-    iface::{Config, Routes, SocketHandle, SocketSet},
+    iface::{Config, SocketHandle, SocketSet},
     socket::dhcpv4,
     wire::{self, IpCidr},
 };
 
 use super::{common::IfaceCommon, internal::IfaceInternal, Iface};
-use crate::{prelude::*, process::namespace::net_namespace::NetNamespace};
+use crate::{prelude::*, process::namespaces::net_namespace::NetNamespace};
 
 pub struct IfaceVirtio {
     driver: Arc<SpinLock<dyn AnyNetworkDevice>>,
@@ -24,7 +24,6 @@ impl IfaceVirtio {
         let interface = {
             let mac_addr = virtio_net.lock().mac_addr();
             let ip_addr = IpCidr::new(wire::IpAddress::Ipv4(wire::Ipv4Address::UNSPECIFIED), 0);
-            let routes = Routes::new();
             let config = {
                 let mut config = Config::new();
                 config.hardware_addr = Some(wire::HardwareAddress::Ethernet(
@@ -39,7 +38,7 @@ impl IfaceVirtio {
             });
             interface
         };
-        let common = IfaceCommon::new(interface, net_ns.clone());
+        let common = IfaceCommon::new(interface, net_ns);
         let mut socket_set = common.sockets();
         let dhcp_handle = init_dhcp_client(&mut socket_set);
         drop(socket_set);

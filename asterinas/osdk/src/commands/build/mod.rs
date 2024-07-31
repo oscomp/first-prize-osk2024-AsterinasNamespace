@@ -2,6 +2,7 @@
 
 mod bin;
 mod grub;
+mod qcow2;
 
 use std::{
     ffi::OsString,
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use bin::strip_elf_for_qemu;
+use bin::make_elf_for_qemu;
 
 use super::util::{cargo, profile_name_adapter, COMMON_CARGO_ARGS, DEFAULT_TARGET_RELPATH};
 use crate::{
@@ -149,7 +150,7 @@ pub fn do_build(
     };
 
     let aster_elf = build_kernel_elf(
-        &config.target_arch,
+        config.target_arch,
         &build.profile,
         &build.features[..],
         build.no_default_features,
@@ -159,7 +160,7 @@ pub fn do_build(
     );
 
     match boot.method {
-        BootMethod::GrubRescueIso => {
+        BootMethod::GrubRescueIso | BootMethod::GrubQcow2 => {
             info!("Building boot device image");
             let bootdev_image = grub::create_bootdev_image(
                 &osdk_output_directory,
@@ -168,14 +169,17 @@ pub fn do_build(
                 config,
                 action,
             );
-            bundle.consume_vm_image(bootdev_image);
+            if matches!(boot.method, BootMethod::GrubQcow2) {
+                let qcow2_image = qcow2::convert_iso_to_qcow2(bootdev_image);
+                bundle.consume_vm_image(qcow2_image);
+            } else {
+                bundle.consume_vm_image(bootdev_image);
+            }
+            bundle.consume_aster_bin(aster_elf);
         }
         BootMethod::QemuDirect => {
-            let stripped_elf = strip_elf_for_qemu(&osdk_output_directory, &aster_elf);
-            bundle.consume_aster_bin(stripped_elf);
-        }
-        BootMethod::GrubQcow2 => {
-            todo!()
+            let qemu_elf = make_elf_for_qemu(&osdk_output_directory, &aster_elf, build.strip_elf);
+            bundle.consume_aster_bin(qemu_elf);
         }
     }
 
@@ -183,7 +187,7 @@ pub fn do_build(
 }
 
 fn build_kernel_elf(
-    arch: &Arch,
+    arch: Arch,
     profile: &str,
     features: &[String],
     no_default_features: bool,
@@ -201,11 +205,21 @@ fn build_kernel_elf(
         &env_rustflags,
         &rustc_linker_script_arg,
         "-C relocation-model=static",
-        "-Z relro-level=off",
+        "-C relro-level=off",
         // We do not really allow unwinding except for kernel testing. However, we need to specify
         // this to show backtraces when panicking.
         "-C panic=unwind",
+        // This is to let rustc know that "cfg(ktest)" is our well-known configuration.
+        // See the [Rust Blog](https://blog.rust-lang.org/2024/05/06/check-cfg.html) for details.
+        "--check-cfg cfg(ktest)",
     ]);
+
+    if matches!(arch, Arch::X86_64) {
+        // This is a workaround for <https://github.com/asterinas/asterinas/issues/839>.
+        // It makes running on Intel CPUs after Ivy Bridge (2012) faster, but much slower
+        // on older CPUs.
+        rustflags.push("-C target-feature=+ermsb");
+    }
 
     let mut command = cargo();
     command.env_remove("RUSTUP_TOOLCHAIN");
@@ -241,6 +255,7 @@ fn build_kernel_elf(
 
     AsterBin::new(
         aster_bin_path,
+        arch,
         AsterBinType::Elf(AsterElfMeta {
             has_linux_header: false,
             has_pvh_header: false,
@@ -262,7 +277,7 @@ fn get_last_modified_time(path: impl AsRef<Path>) -> SystemTime {
 
         let metadata = entry.metadata().unwrap();
         if metadata.is_dir() {
-            last_modified = std::cmp::max(last_modified, get_last_modified_time(&entry.path()));
+            last_modified = std::cmp::max(last_modified, get_last_modified_time(entry.path()));
         } else {
             last_modified = std::cmp::max(last_modified, metadata.modified().unwrap());
         }

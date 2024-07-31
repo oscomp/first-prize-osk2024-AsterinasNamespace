@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+#![allow(unused_variables)]
+
 use core::ops::Range;
 
-use aster_frame::vm::{PageFlags, VmFrame, VmFrameVec, VmIo, VmMapOptions, VmSpace};
+use ostd::mm::{
+    vm_space::VmQueryResult, CachePolicy, Frame, PageFlags, PageProperty, VmIo, VmSpace,
+};
 
 use super::{interval::Interval, is_intersected, Vmar, Vmar_};
 use crate::{
@@ -140,21 +145,16 @@ impl VmMapping {
 
     /// Add a new committed page and map it to vmspace. If copy on write is set, it's allowed to unmap the page at the same address.
     /// FIXME: This implementation based on the truth that we map one page at a time. If multiple pages are mapped together, this implementation may have problems
-    pub(super) fn map_one_page(
-        &self,
-        page_idx: usize,
-        frame: VmFrame,
-        is_readonly: bool,
-    ) -> Result<()> {
+    fn map_one_page(&self, page_idx: usize, frame: Frame, is_readonly: bool) -> Result<()> {
         let parent = self.parent.upgrade().unwrap();
         let vm_space = parent.vm_space();
         self.inner
             .lock()
-            .map_one_page(&self.vmo, vm_space, page_idx, frame, is_readonly)
+            .map_one_page(vm_space, page_idx, frame, is_readonly)
     }
 
     /// unmap a page
-    pub(super) fn unmap_one_page(&self, page_idx: usize) -> Result<()> {
+    fn unmap_one_page(&self, page_idx: usize) -> Result<()> {
         let parent = self.parent.upgrade().unwrap();
         let vm_space = parent.vm_space();
         self.inner.lock().unmap_one_page(vm_space, page_idx)
@@ -196,22 +196,41 @@ impl VmMapping {
         let write_perms = VmPerms::WRITE;
         self.check_perms(&write_perms)?;
 
-        let mut page_addr =
-            self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;
-        for page_idx in page_idx_range {
-            let parent = self.parent.upgrade().unwrap();
-            let vm_space = parent.vm_space();
+        // We need to make sure the mapping exists.
+        //
+        // Also, if the `VmMapping` has the write permission but the corresponding
+        // PTE is present and is read-only, it would be a copy-on-write page. In
+        // this situation we need to trigger a page fault before writing at the
+        // VMO to guarantee the consistency between VMO and the page table.
+        {
+            let virt_addr =
+                self.map_to_addr() - self.vmo_offset() + page_idx_range.start * PAGE_SIZE;
+            let virt_range = virt_addr..virt_addr + page_idx_range.len() * PAGE_SIZE;
 
-            // The `VmMapping` has the write permission but the corresponding PTE is present and is read-only.
-            // This means this PTE is set to read-only due to the COW mechanism. In this situation we need to trigger a
-            // page fault before writing at the VMO to guarantee the consistency between VMO and the page table.
-            let need_page_fault = vm_space
-                .query(page_addr)?
-                .is_some_and(|prop| !prop.flags.contains(PageFlags::W));
-            if need_page_fault {
-                self.handle_page_fault(page_addr, false, true)?;
+            // FIXME: any sane developer would recommend using `parent.vm_space().cursor(&virt_range)`
+            // to lock the range and check the mapping status. However, this will cause a deadlock because
+            // `Self::handle_page_fault` would like to create a cursor again. The following implementation
+            // indeed introduces a TOCTOU bug.
+            for page_va in virt_range.step_by(PAGE_SIZE) {
+                let parent = self.parent.upgrade().unwrap();
+                let mut cursor = parent
+                    .vm_space()
+                    .cursor(&(page_va..page_va + PAGE_SIZE))
+                    .unwrap();
+                let map_info = cursor.query().unwrap();
+                drop(cursor);
+
+                match map_info {
+                    VmQueryResult::Mapped { va, prop, .. } => {
+                        if !prop.flags.contains(PageFlags::W) {
+                            self.handle_page_fault(va, false, true)?;
+                        }
+                    }
+                    VmQueryResult::NotMapped { va, .. } => {
+                        self.handle_page_fault(va, true, true)?;
+                    }
+                }
             }
-            page_addr += PAGE_SIZE;
         }
 
         self.vmo.write_bytes(vmo_write_offset, buf)?;
@@ -381,12 +400,12 @@ impl VmMapping {
 
     /// Trim a range from the mapping.
     /// There are several cases.
-    /// 1. the trim_range is totally in the mapping. Then the mapping will split as two mappings.
-    /// 2. the trim_range covers the mapping. Then the mapping will be destroyed.
-    /// 3. the trim_range partly overlaps with the mapping, in left or right. Only overlapped part is trimmed.
-    /// If we create a mapping with a new map addr, we will add it to mappings_to_append.
-    /// If the mapping with map addr does not exist ever, the map addr will be added to mappings_to_remove.
-    /// Otherwise, we will directly modify self.
+    ///  1. the trim_range is totally in the mapping. Then the mapping will split as two mappings.
+    ///  2. the trim_range covers the mapping. Then the mapping will be destroyed.
+    ///  3. the trim_range partly overlaps with the mapping, in left or right. Only overlapped part is trimmed.
+    ///     If we create a mapping with a new map addr, we will add it to mappings_to_append.
+    ///     If the mapping with map addr does not exist ever, the map addr will be added to mappings_to_remove.
+    ///     Otherwise, we will directly modify self.
     pub fn trim_mapping(
         self: &Arc<Self>,
         trim_range: &Range<usize>,
@@ -455,36 +474,27 @@ impl VmMapping {
 impl VmMappingInner {
     fn map_one_page(
         &mut self,
-        vmo: &Vmo<Rights>,
         vm_space: &VmSpace,
         page_idx: usize,
-        frame: VmFrame,
+        frame: Frame,
         is_readonly: bool,
     ) -> Result<()> {
-        let map_addr = self.page_map_addr(page_idx);
+        let map_va = self.page_map_addr(page_idx);
+        let map_va = map_va..map_va + PAGE_SIZE;
 
         let vm_perms = {
             let mut perms = self.perms;
             if is_readonly {
-                debug_assert!(vmo.is_cow_vmo());
+                // COW pages are forced to be read-only.
                 perms -= VmPerms::WRITE;
             }
             perms
         };
+        let map_prop = PageProperty::new(vm_perms.into(), CachePolicy::Writeback);
 
-        let vm_map_options = {
-            let mut options = VmMapOptions::new();
-            options.addr(Some(map_addr));
-            options.flags(vm_perms.into());
-            options
-        };
+        let mut cursor = vm_space.cursor_mut(&map_va).unwrap();
+        cursor.map(frame, map_prop);
 
-        // Cow child allows unmapping the mapped page.
-        if vmo.is_cow_vmo() && vm_space.query(map_addr)?.is_some() {
-            vm_space.unmap(&(map_addr..(map_addr + PAGE_SIZE))).unwrap();
-        }
-
-        vm_space.map(VmFrameVec::from_one_frame(frame), &vm_map_options)?;
         self.mapped_pages.insert(page_idx);
         Ok(())
     }
@@ -492,9 +502,10 @@ impl VmMappingInner {
     fn unmap_one_page(&mut self, vm_space: &VmSpace, page_idx: usize) -> Result<()> {
         let map_addr = self.page_map_addr(page_idx);
         let range = map_addr..(map_addr + PAGE_SIZE);
-        if vm_space.query(map_addr)?.is_some() {
-            vm_space.unmap(&range)?;
-        }
+
+        let mut cursor = vm_space.cursor_mut(&range).unwrap();
+        cursor.unmap(PAGE_SIZE);
+
         self.mapped_pages.remove(&page_idx);
         Ok(())
     }
@@ -528,17 +539,8 @@ impl VmMappingInner {
     ) -> Result<()> {
         debug_assert!(range.start % PAGE_SIZE == 0);
         debug_assert!(range.end % PAGE_SIZE == 0);
-        let start_page = (range.start - self.map_to_addr + self.vmo_offset) / PAGE_SIZE;
-        let end_page = (range.end - self.map_to_addr + self.vmo_offset) / PAGE_SIZE;
-        let flags: PageFlags = perms.into();
-        for page_idx in start_page..end_page {
-            let page_addr = self.page_map_addr(page_idx);
-            if vm_space.query(page_addr)?.is_some() {
-                // If the page is already mapped, we will modify page table
-                let page_range = page_addr..(page_addr + PAGE_SIZE);
-                vm_space.protect(&page_range, |p| p.flags = flags)?;
-            }
-        }
+        let mut cursor = vm_space.cursor_mut(&range).unwrap();
+        cursor.protect(range.len(), |p| p.flags = perms.into(), true)?;
         Ok(())
     }
 
@@ -671,12 +673,12 @@ impl<R1, R2> VmarMapOptions<R1, R2> {
     /// part of the mapping that is not backed by the VMO.
     /// So you may wonder: what is the point of supporting such _oversized_
     /// mappings?  The reason is two-fold.
-    /// 1. VMOs are resizable. So even if a mapping is backed by a VMO whose
-    /// size is equal to that of the mapping initially, we cannot prevent
-    /// the VMO from shrinking.
-    /// 2. Mappings are not allowed to overlap by default. As a result,
-    /// oversized mappings can serve as a placeholder to prevent future
-    /// mappings from occupying some particular address ranges accidentally.
+    ///  1. VMOs are resizable. So even if a mapping is backed by a VMO whose
+    ///     size is equal to that of the mapping initially, we cannot prevent
+    ///     the VMO from shrinking.
+    ///  2. Mappings are not allowed to overlap by default. As a result,
+    ///     oversized mappings can serve as a placeholder to prevent future
+    ///     mappings from occupying some particular address ranges accidentally.
     ///
     /// The default value is the size of the VMO.
     pub fn size(mut self, size: usize) -> Self {
@@ -751,6 +753,10 @@ impl<R1, R2> VmarMapOptions<R1, R2> {
         debug_assert!(self.align.is_power_of_two());
         if self.align % PAGE_SIZE != 0 || !self.align.is_power_of_two() {
             return_errno_with_message!(Errno::EINVAL, "invalid align");
+        }
+        debug_assert!(self.size % self.align == 0);
+        if self.size % self.align != 0 {
+            return_errno_with_message!(Errno::EINVAL, "invalid mapping size");
         }
         debug_assert!(self.vmo_offset % self.align == 0);
         if self.vmo_offset % self.align != 0 {

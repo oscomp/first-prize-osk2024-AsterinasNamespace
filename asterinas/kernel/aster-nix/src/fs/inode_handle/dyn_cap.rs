@@ -4,7 +4,7 @@ use aster_rights::TRights;
 use inherit_methods_macro::inherit_methods;
 
 use super::*;
-use crate::prelude::*;
+use crate::{prelude::*, process::signal::Pollable};
 
 impl InodeHandle<Rights> {
     pub fn new(
@@ -19,6 +19,16 @@ impl InodeHandle<Rights> {
         if access_mode.is_writable() && !inode.mode()?.is_writable() {
             return_errno_with_message!(Errno::EACCES, "File is not writable");
         }
+
+        Self::new_unchecked_access(dentry, access_mode, status_flags)
+    }
+
+    pub fn new_unchecked_access(
+        dentry: Arc<Dentry>,
+        access_mode: AccessMode,
+        status_flags: StatusFlags,
+    ) -> Result<Self> {
+        let inode = dentry.inode();
         if access_mode.is_writable() && inode.type_() == InodeType::Dir {
             return_errno_with_message!(Errno::EISDIR, "Directory cannot open to write");
         }
@@ -70,8 +80,12 @@ impl Clone for InodeHandle<Rights> {
 }
 
 #[inherit_methods(from = "self.0")]
+impl Pollable for InodeHandle<Rights> {
+    fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents;
+}
+
+#[inherit_methods(from = "self.0")]
 impl FileLike for InodeHandle<Rights> {
-    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents;
     fn ioctl(&self, cmd: IoctlCmd, arg: usize) -> Result<i32>;
     fn status_flags(&self) -> StatusFlags;
     fn access_mode(&self) -> AccessMode;
@@ -96,6 +110,20 @@ impl FileLike for InodeHandle<Rights> {
             return_errno_with_message!(Errno::EBADF, "File is not writable");
         }
         self.0.write(buf)
+    }
+
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        if !self.1.contains(Rights::READ) {
+            return_errno_with_message!(Errno::EBADF, "file is not readable");
+        }
+        self.0.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        if !self.1.contains(Rights::WRITE) {
+            return_errno_with_message!(Errno::EBADF, "file is not writable");
+        }
+        self.0.write_at(offset, buf)
     }
 
     fn resize(&self, new_size: usize) -> Result<()> {

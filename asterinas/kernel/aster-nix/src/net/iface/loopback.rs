@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use smoltcp::{
-    iface::{Config, Routes},
+    iface::Config,
     phy::{Loopback, Medium},
     wire::IpCidr,
 };
 
 use super::{common::IfaceCommon, internal::IfaceInternal, Iface, IpAddress, Ipv4Address};
-use crate::{prelude::*, process::namespace::net_namespace::NetNamespace};
+use crate::{prelude::*, process::namespaces::net_namespace::NetNamespace};
 
 pub const LOOPBACK_ADDRESS: IpAddress = {
     let ipv4_addr = Ipv4Address::new(127, 0, 0, 1);
@@ -25,7 +25,6 @@ impl IfaceLoopback {
     pub fn new(net_ns: &Arc<Mutex<NetNamespace>>) -> Arc<Self> {
         let mut loopback = Loopback::new(Medium::Ip);
         let interface = {
-            let routes = Routes::new();
             let config = Config::new();
             let mut interface = smoltcp::iface::Interface::new(config, &mut loopback);
             interface.update_ip_addrs(|ip_addrs| {
@@ -36,7 +35,7 @@ impl IfaceLoopback {
             interface
         };
         println!("Loopback ipaddr: {}", interface.ipv4_addr().unwrap());
-        let common = IfaceCommon::new(interface, net_ns.clone());
+        let common = IfaceCommon::new(interface, net_ns);
         Arc::new_cyclic(|weak| Self {
             driver: Mutex::new(loopback),
             common,

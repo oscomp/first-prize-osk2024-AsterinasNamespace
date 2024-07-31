@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(unused_variables)]
+
 //! Virtual Memory Address Regions (VMARs).
 
 mod dyn_cap;
@@ -11,15 +13,15 @@ pub mod vm_mapping;
 use core::{cmp::min, ops::Range};
 
 use align_ext::AlignExt;
-use aster_frame::vm::{VmSpace, MAX_USERSPACE_VADDR};
 use aster_rights::Rights;
+use ostd::mm::{VmSpace, MAX_USERSPACE_VADDR};
 
 use self::{
     interval::{Interval, IntervalSet},
     vm_mapping::VmMapping,
 };
 use super::page_fault_handler::PageFaultHandler;
-use crate::{prelude::*, vm::perms::VmPerms};
+use crate::{prelude::*, thread::exception::handle_page_fault, vm::perms::VmPerms};
 
 /// Virtual Memory Address Regions (VMARs) are a type of capability that manages
 /// user address spaces.
@@ -30,24 +32,15 @@ use crate::{prelude::*, vm::perms::VmPerms};
 /// whose semantics are explained below.
 ///
 /// The semantics of each access rights for VMARs are described below:
-/// * The Dup right allows duplicating a VMAR and creating children out of
-/// a VMAR.
-/// * The Read, Write, Exec rights allow creating memory mappings with
-/// readable, writable, and executable access permissions, respectively.
-/// * The Read and Write rights allow the VMAR to be read from and written to
-/// directly.
+///  * The Dup right allows duplicating a VMAR and creating children out of
+///    a VMAR.
+///  * The Read, Write, Exec rights allow creating memory mappings with
+///    readable, writable, and executable access permissions, respectively.
+///  * The Read and Write rights allow the VMAR to be read from and written to
+///    directly.
 ///
 /// VMARs are implemented with two flavors of capabilities:
 /// the dynamic one (`Vmar<Rights>`) and the static one (`Vmar<R: TRights>).
-///
-/// # Implementation
-///
-/// `Vmar` provides high-level APIs for address space management by wrapping
-/// around its low-level counterpart `_frame::vm::VmFrames`.
-/// Compared with `VmFrames`,
-/// `Vmar` is easier to use (by offering more powerful APIs) and
-/// harder to misuse (thanks to its nature of being capability).
-///
 pub struct Vmar<R = Rights>(Arc<Vmar_>, R);
 
 pub trait VmarRightsOp {
@@ -172,13 +165,9 @@ impl Vmar_ {
             vm_mappings: BTreeMap::new(),
             free_regions,
         };
-        Vmar_::new(
-            vmar_inner,
-            Arc::new(VmSpace::new()),
-            0,
-            ROOT_VMAR_CAP_ADDR,
-            None,
-        )
+        let vm_space = VmSpace::new();
+        vm_space.register_page_fault_handler(handle_page_fault);
+        Vmar_::new(vmar_inner, Arc::new(vm_space), 0, ROOT_VMAR_CAP_ADDR, None)
     }
 
     fn is_root_vmar(&self) -> bool {
@@ -867,55 +856,37 @@ impl<'a, V: Interval<Vaddr> + 'a> IntervalSet<'a, Vaddr> for BTreeMap<Vaddr, V> 
     type Item = V;
     fn find(&'a self, range: &Range<Vaddr>) -> impl IntoIterator<Item = &'a Self::Item> + 'a {
         let mut res = Vec::new();
-        let mut start_cursor = self.lower_bound(core::ops::Bound::Excluded(&range.start));
-        let start_key = {
-            start_cursor.move_prev();
-            if start_cursor.key().is_none()
-                || start_cursor.value().unwrap().range().end <= range.start
-            {
-                // the start_cursor is pointing to the "ghost" non-element before the first element
-                // or not intersected
-                start_cursor.move_next();
+        let mut cursor = self.lower_bound(core::ops::Bound::Excluded(&range.start));
+        // There's one previous element that may intersect with the range.
+        if let Some((_, v)) = cursor.peek_prev() {
+            if v.range().end > range.start {
+                res.push(v);
             }
-            if start_cursor.key().is_none()
-                || start_cursor.value().unwrap().range().start >= range.end
-            {
-                // return None if the start_cursor is pointing to the "ghost" non-element after the last element
-                // or not intersected
-                return res;
-            }
-            start_cursor.key().unwrap()
-        };
-        let mut end_cursor = start_cursor.clone();
-        loop {
-            if end_cursor.key().is_none() || end_cursor.value().unwrap().range().start >= range.end
-            {
-                // the end_cursor is pointing to the "ghost" non-element after the last element
-                // or not intersected
+        }
+        // Find all intersected elements following it.
+        while let Some((_, v)) = cursor.next() {
+            if v.range().start >= range.end {
                 break;
             }
-            res.push(end_cursor.value().unwrap());
-            end_cursor.move_next();
+            res.push(v);
         }
 
         res
     }
 
     fn find_one(&'a self, point: &Vaddr) -> Option<&'a Self::Item> {
-        let mut cursor = self.lower_bound(core::ops::Bound::Excluded(point));
-        cursor.move_prev();
-        if cursor.key().is_none() || cursor.value().unwrap().range().end <= *point {
-            // the cursor is pointing to the "ghost" non-element before the first element
-            // or not intersected
-            cursor.move_next();
+        let cursor = self.lower_bound(core::ops::Bound::Excluded(point));
+        // There's one previous element and one following element that may
+        // contain the point. If they don't, there's no other chances.
+        if let Some((_, v)) = cursor.peek_prev() {
+            if v.range().end > *point {
+                return Some(v);
+            }
+        } else if let Some((_, v)) = cursor.peek_next() {
+            if v.range().start <= *point {
+                return Some(v);
+            }
         }
-        // return None if the cursor is pointing to the "ghost" non-element after the last element
-        cursor.key()?;
-
-        if cursor.value().unwrap().range().start > *point {
-            None
-        } else {
-            Some(cursor.value().unwrap())
-        }
+        None
     }
 }

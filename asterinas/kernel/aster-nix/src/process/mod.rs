@@ -4,7 +4,7 @@ mod clone;
 pub mod credentials;
 mod exit;
 mod kill;
-pub mod namespace;
+pub(super) mod namespaces;
 pub mod posix_thread;
 #[allow(clippy::module_inception)]
 mod process;
@@ -15,10 +15,11 @@ mod program_loader;
 mod rlimit;
 pub mod signal;
 mod status;
+pub mod sync;
 mod term_status;
 mod wait;
 
-pub use clone::{clone_child, do_unshare, CloneArgs, CloneFlags};
+pub use clone::{clone_child, unshare, CloneArgs, CloneFlags};
 pub use credentials::{credentials, credentials_mut, Credentials, Gid, Uid};
 pub use exit::do_exit_group;
 pub use kill::{kill, kill_all, kill_group, tgkill};
@@ -32,3 +33,8 @@ pub use program_loader::{check_executable_file, load_program_to_vm};
 pub use rlimit::ResourceType;
 pub use term_status::TermStatus;
 pub use wait::{wait_child_exit, WaitOptions};
+
+pub(super) fn init() {
+    process::init();
+    posix_thread::futex::init();
+}

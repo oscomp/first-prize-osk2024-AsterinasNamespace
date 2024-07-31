@@ -70,7 +70,7 @@ impl FsResolver {
         let follow_tail_link = !(creation_flags.contains(CreationFlags::O_NOFOLLOW)
             || creation_flags.contains(CreationFlags::O_CREAT)
                 && creation_flags.contains(CreationFlags::O_EXCL));
-        let dentry = match self.lookup_inner(path, follow_tail_link) {
+        let inode_handle = match self.lookup_inner(path, follow_tail_link) {
             Ok(dentry) => {
                 let inode = dentry.inode();
                 if inode.type_() == InodeType::SymLink
@@ -92,7 +92,11 @@ impl FsResolver {
                         "O_DIRECTORY is specified but file is not a directory"
                     );
                 }
-                dentry
+
+                if creation_flags.contains(CreationFlags::O_TRUNC) {
+                    dentry.resize(0)?;
+                }
+                InodeHandle::new(dentry, access_mode, status_flags)?
             }
             Err(e)
                 if e.error() == Errno::ENOENT
@@ -109,12 +113,14 @@ impl FsResolver {
                 if !dir_dentry.mode()?.is_writable() {
                     return_errno_with_message!(Errno::EACCES, "file cannot be created");
                 }
-                dir_dentry.new_fs_child(&file_name, InodeType::File, inode_mode)?
+
+                let dentry = dir_dentry.new_fs_child(&file_name, InodeType::File, inode_mode)?;
+                // Don't check access mode for newly created file
+                InodeHandle::new_unchecked_access(dentry, access_mode, status_flags)?
             }
             Err(e) => return Err(e),
         };
 
-        let inode_handle = InodeHandle::new(dentry, access_mode, status_flags)?;
         Ok(inode_handle)
     }
 
@@ -312,6 +318,31 @@ impl FsResolver {
         }
 
         Ok((dir_dentry, base_name))
+    }
+
+    /// The method used to create a new file using pathname.
+    ///
+    /// For example, mkdir, mknod, link, and symlink all need to create
+    /// new file and all need to perform unique processing on the last
+    /// component of the path name. It is used to provide a unified
+    /// method for pathname lookup and error handling.
+    ///
+    /// is_dir is used to determine whether a directory needs to be created.
+    pub fn lookup_dir_and_new_basename(
+        &self,
+        path: &FsPath,
+        is_dir: bool,
+    ) -> Result<(Arc<Dentry>, String)> {
+        let (dir_dentry, filename) = self.lookup_dir_and_base_name_inner(path, false)?;
+        if dir_dentry.lookup(filename.trim_end_matches('/')).is_ok() {
+            return_errno_with_message!(Errno::EEXIST, "file exists");
+        }
+
+        if !is_dir && filename.ends_with('/') {
+            return_errno_with_message!(Errno::ENOENT, "No such file or directory");
+        }
+
+        Ok((dir_dentry, filename))
     }
 }
 

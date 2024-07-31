@@ -2,8 +2,6 @@
 
 use core::time::Duration;
 
-use aster_frame::vm::VmIo;
-
 use super::SyscallReturn;
 use crate::{
     events::IoEvents,
@@ -111,9 +109,19 @@ fn do_epoll_wait(epfd: FileDesc, max_events: i32, timeout: i32) -> Result<Vec<Ep
         .get_file(epfd)?
         .downcast_ref::<EpollFile>()
         .ok_or(Error::with_message(Errno::EINVAL, "not epoll file"))?;
-    let epoll_events = epoll_file.wait(max_events, timeout.as_ref())?;
+    let result = epoll_file.wait(max_events, timeout.as_ref());
 
-    Ok(epoll_events)
+    // As mentioned in the manual, the return value should be zero if no file descriptor becomes ready
+    // during the requested `timeout` milliseconds. So we ignore `Err(ETIME)` and return an empty vector.
+    //
+    // Manual: <https://www.man7.org/linux/man-pages/man2/epoll_wait.2.html>
+    if result
+        .as_ref()
+        .is_err_and(|err| err.error() == Errno::ETIME)
+    {
+        return Ok(Vec::new());
+    }
+    result
 }
 
 pub fn sys_epoll_wait(
@@ -127,7 +135,6 @@ pub fn sys_epoll_wait(
         epfd, events_addr, max_events, timeout
     );
 
-    // Call do_epoll_wait to carry out the waiting process for events
     let epoll_events = do_epoll_wait(epfd, max_events, timeout)?;
 
     // Write back
@@ -142,37 +149,31 @@ pub fn sys_epoll_wait(
 }
 
 fn set_signal_mask(set_ptr: Vaddr) -> Result<u64> {
-    let current = current!();
+    let new_set: Option<u64> = if set_ptr != 0 {
+        Some(read_val_from_user::<u64>(set_ptr)?)
+    } else {
+        None
+    };
+
     let current_thread = current_thread!();
     let posix_thread = current_thread.as_posix_thread().unwrap();
-    let root_vmar = current.root_vmar();
     let mut sig_mask = posix_thread.sig_mask().lock();
+
     let old_sig_mask_value = sig_mask.as_u64();
 
-    println!("old sig mask value: 0x{:x}", old_sig_mask_value);
-
-    if set_ptr != 0 {
-        let new_set = root_vmar.read_val::<u64>(set_ptr)?;
+    if let Some(new_set) = new_set {
         sig_mask.set(new_set);
     }
-
-    println!("new set = {:x?}", &sig_mask);
 
     Ok(old_sig_mask_value)
 }
 
-fn restore_signal_mask(sig_mask_val: u64) -> Result<()> {
+fn restore_signal_mask(sig_mask_val: u64) {
     let current_thread = current_thread!();
     let posix_thread = current_thread.as_posix_thread().unwrap();
     let mut sig_mask = posix_thread.sig_mask().lock();
 
-    println!("current set = {:x?}", &sig_mask);
-
     sig_mask.set(sig_mask_val);
-
-    println!("now set = {:x?}", &sig_mask);
-
-    Ok(())
 }
 
 pub fn sys_epoll_pwait(
@@ -181,18 +182,30 @@ pub fn sys_epoll_pwait(
     max_events: i32,
     timeout: i32,
     sigmask: Vaddr,
+    sigset_size: usize,
 ) -> Result<SyscallReturn> {
     debug!(
-        "epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout = {:?}, sigmask = 0x{:x}",
-        epfd, events_addr, max_events, timeout, sigmask
+        "epfd = {}, events_addr = 0x{:x}, max_events = {}, timeout = {:?}, sigmask = 0x{:x}, sigset_size = {}",
+        epfd, events_addr, max_events, timeout, sigmask, sigset_size
     );
+
+    if sigset_size != 8 {
+        error!("sigset size is not equal to 8");
+    }
 
     let old_sig_mask_value = set_signal_mask(sigmask)?;
 
-    // Call do_epoll_wait to carry out the waiting process for events
-    let ready_events = do_epoll_wait(epfd, max_events, timeout)?;
-
-    restore_signal_mask(old_sig_mask_value)?;
+    let ready_events = match do_epoll_wait(epfd, max_events, timeout) {
+        Ok(events) => {
+            restore_signal_mask(old_sig_mask_value);
+            events
+        }
+        Err(e) => {
+            // Restore the signal mask even if an error occurs
+            restore_signal_mask(old_sig_mask_value);
+            return Err(e);
+        }
+    };
 
     // Write back
     let mut write_addr = events_addr;

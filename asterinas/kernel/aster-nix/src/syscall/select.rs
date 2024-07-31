@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+
 use core::time::Duration;
 
 use super::{
@@ -57,6 +59,11 @@ pub fn sys_select(
         exceptfds.as_mut(),
         timeout,
     )?;
+
+    // FIXME: The Linux select() and pselect6() system call
+    // modifies its timeout argument to reflect the amount of time not slept.
+    // However, the glibc wrapper function hides this behavior.
+    // Maybe we should follow the Linux behavior.
 
     let set_fdset = |fdset_addr: Vaddr, fdset: Option<FdSet>| -> Result<()> {
         if let Some(fdset) = fdset {

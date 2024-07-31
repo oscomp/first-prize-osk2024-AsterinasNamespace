@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+
 use super::SyscallReturn;
 use crate::{
     fs::{
@@ -75,16 +77,35 @@ pub fn sys_fstatat(
     Ok(SyscallReturn::Return(0))
 }
 
-bitflags! {
-    pub struct Mode: u16 {
-        const S_IFMT = 0o170000;
-        const S_IFSOCK = 0o140000;
-        const S_IFCHR = 0o020000;
-        const S_IFBLK = 0o060000;
-        const S_IFDIR = 0o040000;
-        const S_IFIFO = 0o010000;
-        const S_IFREG = 0o100000;
-        const S_IFLNK = 0o120000;
+/// File type mask.
+const S_IFMT: u16 = 0o170000;
+
+/// Enum representing different file types.
+#[derive(Debug, PartialEq)]
+pub enum FileType {
+    Socket,
+    CharacterDevice,
+    BlockDevice,
+    Directory,
+    Fifo,
+    RegularFile,
+    Symlink,
+    Unknown,
+}
+
+impl FileType {
+    /// Extract the file type from the mode.
+    pub fn from_mode(mode: u16) -> FileType {
+        match mode & S_IFMT {
+            0o140000 => FileType::Socket,          // Socket.
+            0o020000 => FileType::CharacterDevice, // Character device.
+            0o060000 => FileType::BlockDevice,     // Block device.
+            0o040000 => FileType::Directory,       // Directory.
+            0o010000 => FileType::Fifo,            // FIFO (named pipe).
+            0 | 0o100000 => FileType::RegularFile, // Regular file.
+            0o120000 => FileType::Symlink,         // Symbolic link.
+            _ => FileType::Unknown,                // Unkonwn file type.
+        }
     }
 }
 
@@ -95,7 +116,7 @@ pub struct Stat {
     /// ID of device containing file
     st_dev: u64,
     /// Inode number
-    st_ino: usize,
+    st_ino: u64,
     /// Number of hard links
     st_nlink: usize,
     /// File type and mode

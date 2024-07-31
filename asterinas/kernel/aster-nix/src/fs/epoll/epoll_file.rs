@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(dead_code)]
+#![allow(unused_variables)]
+
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -9,7 +12,7 @@ use super::*;
 use crate::{
     events::Observer,
     fs::{file_handle::FileLike, file_table::FdEvents, utils::IoctlCmd},
-    process::signal::{Pollee, Poller},
+    process::signal::{Pollable, Pollee, Poller},
 };
 
 /// A file-like object that provides epoll API.
@@ -184,7 +187,7 @@ impl EpollFile {
             // If no ready entries for now, wait for them
             if poller.is_none() {
                 poller = Some(Poller::new());
-                let events = self.pollee.poll(IoEvents::IN, poller.as_ref());
+                let events = self.pollee.poll(IoEvents::IN, poller.as_mut());
                 if !events.is_empty() {
                     continue;
                 }
@@ -318,6 +321,12 @@ impl Drop for EpollFile {
     }
 }
 
+impl Pollable for EpollFile {
+    fn poll(&self, mask: IoEvents, poller: Option<&mut Poller>) -> IoEvents {
+        self.pollee.poll(mask, poller)
+    }
+}
+
 // Implement the common methods required by FileHandle
 impl FileLike for EpollFile {
     fn read(&self, buf: &mut [u8]) -> Result<usize> {
@@ -330,10 +339,6 @@ impl FileLike for EpollFile {
 
     fn ioctl(&self, _cmd: IoctlCmd, _arg: usize) -> Result<i32> {
         return_errno_with_message!(Errno::EINVAL, "epoll files do not support ioctl");
-    }
-
-    fn poll(&self, mask: IoEvents, poller: Option<&Poller>) -> IoEvents {
-        self.pollee.poll(mask, poller)
     }
 
     fn register_observer(

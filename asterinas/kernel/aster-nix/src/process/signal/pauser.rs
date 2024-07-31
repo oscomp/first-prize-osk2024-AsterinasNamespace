@@ -1,32 +1,40 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#![allow(unused_variables)]
+
 use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use aster_frame::sync::WaitQueue;
+use ostd::sync::WaitQueue;
 
 use super::{sig_mask::SigMask, SigEvents, SigEventsFilter};
 use crate::{
-    events::Observer, prelude::*, process::posix_thread::PosixThreadExt, time::wait::WaitTimeout,
+    events::Observer,
+    prelude::*,
+    process::posix_thread::{PosixThread, PosixThreadExt},
+    thread::Thread,
+    time::wait::WaitTimeout,
 };
 
 /// A `Pauser` allows pausing the execution of the current thread until certain conditions are reached.
 ///
-/// Behind the scene, `Pauser` is implemented with `Waiter` and `WaiterQueue`.
-/// But unlike its `Waiter` relatives, `Pauser` is aware of POSIX signals:
+/// Behind the scene, `Pauser` is implemented with [`Waiter`] and [`WaitQueue`].
+/// But unlike its [`Waiter`] relatives, `Pauser` is aware of POSIX signals:
 /// if a thread paused by a `Pauser` receives a signal, then the thread will resume its execution.
 ///
-/// Another key difference is that `Pauser` combines the two roles of `Waiter` and `WaiterQueue`
+/// Another key difference is that `Pauser` combines the two roles of [`Waiter`] and [`WaitQueue`]
 /// into one. Both putting the current thread to sleep and waking it up can be done through the
 /// same `Pauser` object, using its `pause`- and `resume`-family methods.
+///
+/// [`Waiter`]: ostd::sync::Waiter
 ///
 /// # Example
 ///
 /// Here is how the current thread can be put to sleep with a `Pauser`.
 ///
-/// ```rust
+/// ```no_run
 /// let pauser = Pauser::new(SigMask::new_full());
 /// // Pause the execution of the current thread until a user-given condition is met
 /// // or the current thread is interrupted by a signal.
@@ -52,35 +60,39 @@ use crate::{
 /// Then, this second thread can resume the execution of the first thread
 /// even when `cond()` does not return `true`.
 ///
-/// ```
+/// ```no_run
 /// pauser.resume_all();
 /// ```
 pub struct Pauser {
     wait_queue: WaitQueue,
     sig_mask: SigMask,
-    is_interrupted: AtomicBool,
 }
 
 impl Pauser {
-    /// Create a new `Pauser`. The `Pauser` can be interrupted by all signals except that
-    /// are blocked by current thread.
+    /// Creates a new `Pauser`.
+    ///
+    /// The `Pauser` can be interrupted by all signals
+    /// except that are blocked by current thread.
     pub fn new() -> Arc<Self> {
         Self::new_with_mask(SigMask::new_empty())
     }
 
-    /// Create a new `Pauser`, the `Pauser` will ignore signals that are in `sig_mask` and
-    /// blocked by current thread.
+    /// Creates a new `Pauser` with specified `sig_mask`.
+    ///
+    /// The `Pauser` will ignore signals that are in `sig_mask`
+    /// or blocked by current thread.
     pub fn new_with_mask(sig_mask: SigMask) -> Arc<Self> {
         let wait_queue = WaitQueue::new();
         Arc::new(Self {
             wait_queue,
             sig_mask,
-            is_interrupted: AtomicBool::new(false),
         })
     }
 
-    /// Pause the execution of current thread until the `cond` is met ( i.e., `cond()`
+    /// Pauses the execution of current thread until the `cond` is met ( i.e., `cond()`
     /// returns `Some(_)` ), or some signal is received by current thread or process.
+    ///
+    /// # Errors
     ///
     /// If some signal is received before `cond` is met, this method will returns `Err(EINTR)`.
     pub fn pause_until<F, R>(self: &Arc<Self>, cond: F) -> Result<R>
@@ -90,12 +102,16 @@ impl Pauser {
         self.do_pause(cond, None)
     }
 
-    /// Pause the execution of current thread until the `cond` is met ( i.e., `cond()` returns
+    /// Pauses the execution of current thread until the `cond` is met ( i.e., `cond()` returns
     /// `Some(_)` ), or some signal is received by current thread or process, or the given
     /// `timeout` is expired.
     ///
+    /// # Errors
+    ///
     /// If `timeout` is expired before the `cond` is met or some signal is received,
-    /// it will returns `Err(ETIME)`.
+    /// it will returns [`ETIME`].
+    ///
+    /// [`ETIME`]: crate::error::Errno::ETIME
     pub fn pause_until_or_timeout<F, R>(self: &Arc<Self>, cond: F, timeout: &Duration) -> Result<R>
     where
         F: FnMut() -> Option<R>,
@@ -107,77 +123,179 @@ impl Pauser {
     where
         F: FnMut() -> Option<R>,
     {
-        self.is_interrupted.store(false, Ordering::Release);
-
-        // Register observer on sigqueue
-        let observer = Arc::downgrade(self) as Weak<dyn Observer<SigEvents>>;
-        let filter = {
-            let sig_mask = {
-                let current_thread = current_thread!();
-                let poxis_thread = current_thread.as_posix_thread().unwrap();
-                let mut current_sigmask = *poxis_thread.sig_mask().lock();
-                current_sigmask.block(self.sig_mask.as_u64());
-                current_sigmask
-            };
-            SigEventsFilter::new(sig_mask)
-        };
-
-        let current_thread = current_thread!();
-        let posix_thread = current_thread.as_posix_thread().unwrap();
-        posix_thread.register_sigqueue_observer(observer.clone(), filter);
-
-        // Some signal may come before we register observer, so we do another check here.
-        if posix_thread.has_pending_signal() {
-            self.is_interrupted.store(true, Ordering::Release);
-        }
-
-        enum Res<R> {
-            Ok(R),
-            Interrupted,
-        }
+        let current_thread = Thread::current();
+        let sig_queue_waiter =
+            SigObserverRegistrar::new(current_thread.as_ref(), self.sig_mask, self.clone());
 
         let cond = || {
             if let Some(res) = cond() {
-                return Some(Res::Ok(res));
+                return Some(Ok(res));
             }
 
-            if self.is_interrupted.load(Ordering::Acquire) {
-                return Some(Res::Interrupted);
+            if sig_queue_waiter.is_interrupted() {
+                return Some(Err(Error::with_message(
+                    Errno::EINTR,
+                    "the current thread is interrupted by a signal",
+                )));
             }
 
             None
         };
 
-        let res = if let Some(timeout) = timeout {
+        if let Some(timeout) = timeout {
             self.wait_queue
                 .wait_until_or_timeout(cond, timeout)
-                .ok_or_else(|| Error::with_message(Errno::ETIME, "timeout is reached"))?
+                .ok_or_else(|| Error::with_message(Errno::ETIME, "the time limit is reached"))?
         } else {
             self.wait_queue.wait_until(cond)
-        };
-
-        posix_thread.unregiser_sigqueue_observer(&observer);
-
-        match res {
-            Res::Ok(r) => Ok(r),
-            Res::Interrupted => return_errno_with_message!(Errno::EINTR, "interrupted by signal"),
         }
     }
 
-    /// Resume all paused threads on this pauser.
+    /// Resumes all paused threads on this pauser.
     pub fn resume_all(&self) {
         self.wait_queue.wake_all();
     }
 
-    /// Resume one paused thread on this pauser.
+    /// Resumes one paused thread on this pauser.
     pub fn resume_one(&self) {
         self.wait_queue.wake_one();
     }
 }
 
-impl Observer<SigEvents> for Pauser {
-    fn on_events(&self, events: &SigEvents) {
+enum SigObserverRegistrar<'a> {
+    // A POSIX thread may be interrupted by a signal if the signal is not masked.
+    PosixThread {
+        thread: &'a PosixThread,
+        old_mask: SigMask,
+        observer: Arc<SigQueueObserver>,
+    },
+    // A kernel thread ignores all signals. It is not necessary to wait for them.
+    KernelThread,
+}
+
+impl<'a> SigObserverRegistrar<'a> {
+    fn new(
+        current_thread: Option<&'a Arc<Thread>>,
+        sig_mask: SigMask,
+        pauser: Arc<Pauser>,
+    ) -> Self {
+        let Some(thread) = current_thread.and_then(|thread| thread.as_posix_thread()) else {
+            return Self::KernelThread;
+        };
+
+        // Block `sig_mask`.
+        let (old_mask, filter) = {
+            let mut locked_mask = thread.sig_mask().lock();
+
+            let old_mask = *locked_mask;
+            let new_mask = {
+                locked_mask.block(sig_mask.as_u64());
+                *locked_mask
+            };
+
+            (old_mask, SigEventsFilter::new(new_mask))
+        };
+
+        // Register `SigQueueObserver`.
+        let observer = SigQueueObserver::new(pauser);
+        thread.register_sigqueue_observer(Arc::downgrade(&observer) as _, filter);
+
+        // Check pending signals after registering the observer to avoid race conditions.
+        if thread.has_pending() {
+            observer.set_interrupted();
+        }
+
+        Self::PosixThread {
+            thread,
+            old_mask,
+            observer,
+        }
+    }
+
+    fn is_interrupted(&self) -> bool {
+        match self {
+            Self::PosixThread { observer, .. } => observer.is_interrupted(),
+            Self::KernelThread => false,
+        }
+    }
+}
+
+impl<'a> Drop for SigObserverRegistrar<'a> {
+    fn drop(&mut self) {
+        let Self::PosixThread {
+            thread,
+            old_mask,
+            observer,
+        } = self
+        else {
+            return;
+        };
+
+        // Restore the state, assuming no one else can modify the current thread's signal mask
+        // during the pause.
+        thread.unregiser_sigqueue_observer(&(Arc::downgrade(observer) as _));
+        thread.sig_mask().lock().set(old_mask.as_u64());
+    }
+}
+
+struct SigQueueObserver {
+    is_interrupted: AtomicBool,
+    pauser: Arc<Pauser>,
+}
+
+impl SigQueueObserver {
+    fn new(pauser: Arc<Pauser>) -> Arc<Self> {
+        Arc::new(Self {
+            is_interrupted: AtomicBool::new(false),
+            pauser,
+        })
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.is_interrupted.load(Ordering::Acquire)
+    }
+
+    fn set_interrupted(&self) {
         self.is_interrupted.store(true, Ordering::Release);
-        self.wait_queue.wake_all();
+    }
+}
+
+impl Observer<SigEvents> for SigQueueObserver {
+    fn on_events(&self, _: &SigEvents) {
+        self.set_interrupted();
+        self.pauser.wait_queue.wake_all();
+    }
+}
+
+#[cfg(ktest)]
+mod test {
+    use ostd::prelude::*;
+
+    use super::*;
+    use crate::thread::{
+        kernel_thread::{KernelThreadExt, ThreadOptions},
+        Thread,
+    };
+
+    #[ktest]
+    fn test_pauser() {
+        let pauser = Pauser::new();
+        let pauser_cloned = pauser.clone();
+
+        let boolean = Arc::new(AtomicBool::new(false));
+        let boolean_cloned = boolean.clone();
+
+        let thread = Thread::spawn_kernel_thread(ThreadOptions::new(move || {
+            Thread::yield_now();
+
+            boolean_cloned.store(true, Ordering::Relaxed);
+            pauser_cloned.resume_all();
+        }));
+
+        pauser
+            .pause_until(|| boolean.load(Ordering::Relaxed).then_some(()))
+            .unwrap();
+
+        thread.join();
     }
 }

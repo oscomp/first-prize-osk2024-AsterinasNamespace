@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use self::iface::spawn_background_poll_thread;
+use spin::Once;
+
+use self::{iface::spawn_background_poll_thread, socket::vsock};
 use crate::{
     net::iface::{Iface, IfaceLoopback, IfaceVirtio},
     prelude::*,
-    process::namespace::net_namespace::NetNamespace,
+    process::namespaces::net_namespace::NetNamespace,
 };
 
 lazy_static! {
@@ -37,9 +39,10 @@ pub fn init() {
             iface_virtio.poll();
         })
     }
-    for ifaces in IFACES.lock().iter() {
-        ifaces.poll();
+    for iface in IFACES.lock().iter() {
+        iface.poll();
     }
+    vsock::init();
 }
 
 /// Lazy init should be called after spawning init thread.

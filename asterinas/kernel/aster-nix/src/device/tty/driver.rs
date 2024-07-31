@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-pub use aster_frame::arch::console;
-use aster_frame::vm::VmReader;
+#![allow(dead_code)]
+
+use ostd::mm::VmReader;
 use spin::Once;
 
 use crate::{
@@ -71,10 +72,16 @@ impl TtyDriver {
     }
 }
 
+impl Default for TtyDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn console_input_callback(mut reader: VmReader) {
     let tty_driver = get_tty_driver();
     while reader.remain() > 0 {
-        let ch = reader.read_val();
+        let ch = reader.read_val().unwrap();
         tty_driver.push_char(ch);
     }
 }

@@ -3,27 +3,23 @@
 use super::socket_addr::SocketAddr;
 use crate::{prelude::*, util::IoVec};
 
-/// Message header used for sendmsg/recvmsg
+/// Message header used for sendmsg/recvmsg.
 #[derive(Debug)]
 pub struct MessageHeader {
     pub(in crate::net) addr: Option<SocketAddr>,
-    pub(in crate::net) io_vecs: Box<[IoVec]>,
     pub(in crate::net) control_message: Option<ControlMessage>,
 }
 
 impl MessageHeader {
-    pub const fn new(
-        addr: Option<SocketAddr>,
-        io_vecs: Box<[IoVec]>,
-        control_message: Option<ControlMessage>,
-    ) -> Self {
+    /// Creates a new `MessageHeader`.
+    pub const fn new(addr: Option<SocketAddr>, control_message: Option<ControlMessage>) -> Self {
         Self {
             addr,
-            io_vecs,
             control_message,
         }
     }
 
+    /// Returns the socket address.
     pub fn addr(&self) -> Option<&SocketAddr> {
         self.addr.as_ref()
     }
@@ -35,12 +31,12 @@ impl MessageHeader {
 #[derive(Debug)]
 pub struct ControlMessage;
 
-/// Copies a single packet from user space.
+/// Copies a message from user space.
 ///
-/// Since udp allows sending and receive packet of length 0,
-/// The returned packet may have length of zero.
-pub fn copy_packet_from_user(io_vecs: &[IoVec]) -> Box<[u8]> {
-    let mut buffer = create_packet_buffer(io_vecs);
+/// Since udp allows sending and receiving packet of length 0,
+/// The returned buffer may have length of zero.
+pub fn copy_message_from_user(io_vecs: &[IoVec]) -> Box<[u8]> {
+    let mut buffer = create_message_buffer(io_vecs);
 
     let mut total_bytes = 0;
     for io_vec in io_vecs {
@@ -51,8 +47,8 @@ pub fn copy_packet_from_user(io_vecs: &[IoVec]) -> Box<[u8]> {
         // FIXME: short read should be allowed here
         match io_vec.read_exact_from_user(dst) {
             Ok(()) => total_bytes += io_vec.len(),
-            Err(e) => {
-                warn!("fails to read packet content from user");
+            Err(_) => {
+                warn!("fails to copy message from user");
                 break;
             }
         }
@@ -62,17 +58,17 @@ pub fn copy_packet_from_user(io_vecs: &[IoVec]) -> Box<[u8]> {
     buffer.into_boxed_slice()
 }
 
-/// Creates a packet buffer whose length
+/// Creates a buffer whose length
 /// is equal to the total length of `io_vecs`.
-pub fn create_packet_buffer(io_vecs: &[IoVec]) -> Vec<u8> {
+pub fn create_message_buffer(io_vecs: &[IoVec]) -> Vec<u8> {
     let buffer_len: usize = io_vecs.iter().map(|iovec| iovec.len()).sum();
     vec![0; buffer_len]
 }
 
-/// Copies a single packet to user space.
+/// Copies a message to user space.
 ///
 /// This method returns the actual copied length.
-pub fn copy_packet_to_user(io_vecs: &[IoVec], packet: &[u8]) -> usize {
+pub fn copy_message_to_user(io_vecs: &[IoVec], message: &[u8]) -> usize {
     let mut total_bytes = 0;
 
     for io_vec in io_vecs {
@@ -80,16 +76,16 @@ pub fn copy_packet_to_user(io_vecs: &[IoVec], packet: &[u8]) -> usize {
             continue;
         }
 
-        let len = io_vec.len().min(packet.len() - total_bytes);
+        let len = io_vec.len().min(message.len() - total_bytes);
         if len == 0 {
             break;
         }
 
-        let src = &packet[total_bytes..total_bytes + len];
+        let src = &message[total_bytes..total_bytes + len];
         match io_vec.write_to_user(src) {
             Ok(len) => total_bytes += len,
-            Err(e) => {
-                warn!("fails to copy packet to user");
+            Err(_) => {
+                warn!("fails to copy message to user");
                 break;
             }
         }
