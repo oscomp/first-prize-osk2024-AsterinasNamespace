@@ -17,6 +17,7 @@
 # 项目简介
 
 ![Asterinas](./images/Asterinas.png)
+
 Linux容器技术面临诸多挑战，如权限管理、文件系统隔离不充分、网络资源隔离不完善等问题，这些限制使得设计安全容器变得困难。[星绽Kernel](https://asterinas.github.io/book/kernel/index.html) 是一个高效、安全、通用的 OS 内核，基于 Rust 语言和 [框内核架构](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html) 架构，提供 Linux ABI；星绽利用其独特的框内核设计，在内存安全性方面提供了强有力的保障。这使得星绽能够为容器技术提供更可靠的操作系统隔离，进而克服Linux容器中的固有缺陷，实现更安全的容器技术。Linux中的容器技术（Linux Container）通过将一个或多个进程与系统的其余部分隔离来实现隔离性，而我们的目标是从零开始构建星绽内核的容器技术——Asterinas Container，并且解决Linux中的缺陷。
 
 # 赛题目标与完成情况
