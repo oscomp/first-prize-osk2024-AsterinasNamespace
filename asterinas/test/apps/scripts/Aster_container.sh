@@ -14,9 +14,17 @@ cd /container
 # 移除 lost+found 目录
 rm -rf lost+found
 
-# 创建 bin 目录并复制 /bin/sh 到 bin 目录
-mkdir -p bin
-cp /bin/sh bin/sh
+# 复制主机上的相关目录到容器中
+cp -r /bin /container/bin
+cp -r /sbin /container/sbin
+cp -r /lib /container/lib
+cp -r /lib64 /container/lib64
+cp -r /etc /container/etc
+cp -r /opt /container/opt
+cp -r /usr /container/usr
+cp -r /root /container/root
+cp -r /tmp /container/tmp
+cp -r /test /container/test
 
 # 设置主机名
 hostname Asterinas_container
